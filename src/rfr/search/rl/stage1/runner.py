@@ -866,6 +866,7 @@ def run_stage1(workflow):
                 value_tensors = []
                 gelu_prob_tensors = []
                 buffer.start_episode()
+                gtrxl_net.eval()
 
                 for step in range(workflow.total_layers):
 
@@ -1006,11 +1007,39 @@ def run_stage1(workflow):
                 )
 
 
+            _episode_metrics = (
+                dict(env.current_episode_metrics)
+                if getattr(env, "current_episode_metrics", None) is not None
+                else {
+                    "loss": base_loss,
+                    "metric1": base_p,
+                    "metric2": base_s,
+                    "cost": env.accumulated_cost,
+                }
+            )
+            _episode_feasible = bool(
+                workflow._candidate_meets_constraints(
+                    float(_episode_metrics["loss"]),
+                    float(_episode_metrics["metric1"]),
+                    float(_episode_metrics["metric2"]),
+                    float(limit_loss),
+                    float(limit_p),
+                    float(limit_s),
+                )
+            )
             final_config = {
                 'gelu': np.array(env.gelu_config),
                 'softmax': np.array(env.softmax_config),
                 'cost': env.accumulated_cost,
                 'reward': episode_reward,
+                'feasible': _episode_feasible,
+                'selection_status': 'selected' if _episode_feasible else 'infeasible',
+                'evaluation': {
+                    'loss': float(_episode_metrics["loss"]),
+                    'metric1': float(_episode_metrics["metric1"]),
+                    'metric2': float(_episode_metrics["metric2"]),
+                    'cost': float(env.accumulated_cost),
+                },
                 'dataset_protocol_hash': workflow.dataset_protocol_hash,
             }
 
@@ -1022,28 +1051,44 @@ def run_stage1(workflow):
                     'softmax': np.array(env.softmax_config),
                     'cost': env.accumulated_cost,
                     'reward': episode_reward,
+                    'feasible': _episode_feasible,
+                    'selection_status': 'selected' if _episode_feasible else 'infeasible',
+                    'evaluation': dict(final_config['evaluation']),
                     'dataset_protocol_hash': workflow.dataset_protocol_hash,
                 }
 
-            _stage1_is_new_best = bool(episode_reward > best_reward)
+            _prev_best_feasible = (
+                bool(best_config.get("feasible", False))
+                if best_config is not None else False
+            )
+            if _episode_feasible:
+                if not _prev_best_feasible:
+                    _stage1_is_new_best = True
+                elif env.accumulated_cost < best_cost - 1e-8:
+                    _stage1_is_new_best = True
+                elif (
+                    abs(env.accumulated_cost - best_cost) <= 1e-8
+                    and episode_reward > best_reward
+                ):
+                    _stage1_is_new_best = True
+                else:
+                    _stage1_is_new_best = False
+            else:
+                _stage1_is_new_best = bool(
+                    (not _prev_best_feasible) and (episode_reward > best_reward)
+                )
             if _stage1_is_new_best:
                 best_reward = episode_reward
                 best_cost = env.accumulated_cost
                 best_config = final_config.copy()
-                workflow.log(f"  回合（Episode） {episode+1}: 新最优！（New Best!） 奖励（Reward）={episode_reward:.4f}, 成本（Cost）={env.accumulated_cost:.2f}")
+                workflow.log(
+                    f"  回合（Episode） {episode+1}: 新最优！（New Best!） "
+                    f"奖励（Reward）={episode_reward:.4f}, 成本（Cost）={env.accumulated_cost:.2f}, "
+                    f"可行（Feasible）={_episode_feasible}"
+                )
                 workflow.log(f"    GELU配置: {env.gelu_config}")
                 workflow.log(f"    Softmax配置: {env.softmax_config}")
 
-            _episode_metrics = (
-                dict(env.current_episode_metrics)
-                if getattr(env, "current_episode_metrics", None) is not None
-                else {
-                    "loss": base_loss,
-                    "metric1": base_p,
-                    "metric2": base_s,
-                    "cost": env.accumulated_cost,
-                }
-            )
             stage1_data_writer.write_episode({
                 "episode": int(episode + 1),
                 "episode_zero_based": int(episode),
@@ -1054,6 +1099,7 @@ def run_stage1(workflow):
                 "metric1": float(_episode_metrics["metric1"]),
                 "metric2": float(_episode_metrics["metric2"]),
                 "cost": float(env.accumulated_cost),
+                "feasible": bool(_episode_feasible),
                 "gelu": np.asarray(env.gelu_config, dtype=int).tolist(),
                 "softmax": np.asarray(env.softmax_config, dtype=int).tolist(),
                 "current_lr": float(current_lr),
@@ -1523,8 +1569,8 @@ def run_stage1(workflow):
         best_config, used_baseline = workflow._select_stage1_reward_best_config(
             best_config,
             best_reward,
-            base_gelu,
-            base_softmax,
+            cost_ref_gelu,
+            cost_ref_softmax,
             base_tot_c,
         )
 

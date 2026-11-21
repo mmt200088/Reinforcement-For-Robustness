@@ -60,20 +60,22 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
         entropy_coef = workflow.get_current_entropy_coef()
 
 
-    if ppo_update_step < stage1_config.GTRXL_WARMUP_STEPS:
-        warmup_factor = (ppo_update_step + 1) / stage1_config.GTRXL_WARMUP_STEPS
+    warmup_steps = max(1, int(stage1_config.GTRXL_WARMUP_STEPS))
+    if ppo_update_step < warmup_steps:
+        warmup_factor = (ppo_update_step + 1) / warmup_steps
         current_lr = workflow.ppo_lr_initial * warmup_factor
-        for param_group in optimizer.param_groups:
-            param_group['lr'] = current_lr
+    else:
+        current_lr = workflow.ppo_lr_initial
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = current_lr
 
 
     _u_seed = (
         int(getattr(workflow, "random_seed", 42))
         ^ (int(ppo_update_step) * 2654435761)
     ) & 0x7FFFFFFFFFFFFFFF
-    torch.manual_seed(_u_seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(_u_seed)
+    perm_generator = torch.Generator(device=device)
+    perm_generator.manual_seed(_u_seed)
 
     (cont_features, layer_indices, prev_g_actions,
      actions_g, old_logprobs, rewards, values, dones, gelu_masks) = buffer.get_batch(device)
@@ -96,92 +98,98 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
     last_value_loss_t = None
     last_entropy_t = None
 
+    was_training = bool(gtrxl_net.training)
+    gtrxl_net.eval()
     kl_early_stop = False
-    for epoch in range(stage1_config.PPO_K_EPOCHS):
-        if kl_early_stop:
-            break
-        ep_indices = torch.randperm(n_eps, device=device)
-        epoch_kl_acc_t = torch.zeros((), device=device)
-        epoch_kl_count = 0
+    try:
+        for epoch in range(stage1_config.PPO_K_EPOCHS):
+            if kl_early_stop:
+                break
+            ep_indices = torch.randperm(n_eps, generator=perm_generator, device=device)
+            epoch_kl_acc_t = torch.zeros((), device=device)
+            epoch_kl_count = 0
 
-        for start in range(0, n_eps, mini_batch_episodes):
-            end = min(start + mini_batch_episodes, n_eps)
-            mb_idx = ep_indices[start:end]
+            for start in range(0, n_eps, mini_batch_episodes):
+                end = min(start + mini_batch_episodes, n_eps)
+                mb_idx = ep_indices[start:end]
 
-            mb_cont = cont_features[mb_idx]
-            mb_layer = layer_indices[mb_idx]
-            mb_prev_g = prev_g_actions[mb_idx]
-            mb_act_g = actions_g[mb_idx]
-            mb_old_lp = old_logprobs[mb_idx]
-            mb_adv = advantages[mb_idx]
-            mb_ret = returns_normalized[mb_idx]
-            mb_old_val = values_normalized[mb_idx]
-            mb_gelu_mask = gelu_masks[mb_idx] if gelu_masks is not None else None
+                mb_cont = cont_features[mb_idx]
+                mb_layer = layer_indices[mb_idx]
+                mb_prev_g = prev_g_actions[mb_idx]
+                mb_act_g = actions_g[mb_idx]
+                mb_old_lp = old_logprobs[mb_idx]
+                mb_adv = advantages[mb_idx]
+                mb_ret = returns_normalized[mb_idx]
+                mb_old_val = values_normalized[mb_idx]
+                mb_gelu_mask = gelu_masks[mb_idx] if gelu_masks is not None else None
 
-            new_logprobs, entropy, new_values_raw = gtrxl_net.evaluate_actions(
-                mb_cont, mb_layer, mb_prev_g, mb_act_g,
-                gelu_mask=mb_gelu_mask
-            )
+                new_logprobs, entropy, new_values_raw = gtrxl_net.evaluate_actions(
+                    mb_cont, mb_layer, mb_prev_g, mb_act_g,
+                    gelu_mask=mb_gelu_mask
+                )
 
-            new_logprobs_flat = new_logprobs.reshape(-1)
-            entropy_flat = entropy.reshape(-1)
-            new_values_flat = new_values_raw.reshape(-1)
-            mb_old_lp_flat = mb_old_lp.reshape(-1)
-            mb_adv_flat = mb_adv.reshape(-1)
-            mb_ret_flat = mb_ret.reshape(-1)
-            mb_old_val_flat = mb_old_val.reshape(-1)
+                new_logprobs_flat = new_logprobs.reshape(-1)
+                entropy_flat = entropy.reshape(-1)
+                new_values_flat = new_values_raw.reshape(-1)
+                mb_old_lp_flat = mb_old_lp.reshape(-1)
+                mb_adv_flat = mb_adv.reshape(-1)
+                mb_ret_flat = mb_ret.reshape(-1)
+                mb_old_val_flat = mb_old_val.reshape(-1)
 
-            ratios = torch.exp(new_logprobs_flat - mb_old_lp_flat)
-            surr1 = ratios * mb_adv_flat
-            surr2 = torch.clamp(ratios, 1 - stage1_config.PPO_EPS_CLIP, 1 + stage1_config.PPO_EPS_CLIP) * mb_adv_flat
-            policy_loss = -torch.min(surr1, surr2).mean()
+                ratios = torch.exp(new_logprobs_flat - mb_old_lp_flat)
+                surr1 = ratios * mb_adv_flat
+                surr2 = torch.clamp(ratios, 1 - stage1_config.PPO_EPS_CLIP, 1 + stage1_config.PPO_EPS_CLIP) * mb_adv_flat
+                policy_loss = -torch.min(surr1, surr2).mean()
 
-            new_values_norm = (new_values_flat - workflow.return_normalizer.mean) / workflow.return_normalizer.std
-            value_clipped = mb_old_val_flat + torch.clamp(
-                new_values_norm - mb_old_val_flat,
-                -stage1_config.VALUE_CLIP_RANGE, stage1_config.VALUE_CLIP_RANGE
-            )
-            huber_loss_fn = nn.HuberLoss(reduction='none', delta=1.0)
-            vl_unclipped = huber_loss_fn(new_values_norm, mb_ret_flat)
-            vl_clipped = huber_loss_fn(value_clipped, mb_ret_flat)
-            value_loss = torch.max(vl_unclipped, vl_clipped).mean()
-
-
-            mean_entropy = entropy_flat.mean()
-            mean_entropy_detached = mean_entropy.detach()
-            entropy_deficit = torch.relu(
-                mean_entropy_detached.new_tensor(stage1_config.GTRXL_ENTROPY_LOWER_BOUND)
-                - mean_entropy_detached
-            )
-            effective_entropy_coef = (
-                entropy_coef
-                + stage1_config.GTRXL_ENTROPY_RECOVERY_MULTIPLIER * entropy_deficit
-            )
-
-            entropy_loss = -mean_entropy
-
-            loss = policy_loss + stage1_config.PPO_VALUE_COEF * value_loss + effective_entropy_coef * entropy_loss
-
-            optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(gtrxl_net.parameters(), 0.5)
-            optimizer.step()
+                new_values_norm = workflow.return_normalizer.normalize(new_values_flat)
+                value_clipped = mb_old_val_flat + torch.clamp(
+                    new_values_norm - mb_old_val_flat,
+                    -stage1_config.VALUE_CLIP_RANGE, stage1_config.VALUE_CLIP_RANGE
+                )
+                huber_loss_fn = nn.HuberLoss(reduction='none', delta=1.0)
+                vl_unclipped = huber_loss_fn(new_values_norm, mb_ret_flat)
+                vl_clipped = huber_loss_fn(value_clipped, mb_ret_flat)
+                value_loss = torch.max(vl_unclipped, vl_clipped).mean()
 
 
-            with torch.no_grad():
-                approx_kl_t = (mb_old_lp_flat - new_logprobs_flat).mean()
-            epoch_kl_acc_t += approx_kl_t.detach()
-            epoch_kl_count += 1
+                mean_entropy = entropy_flat.mean()
+                mean_entropy_detached = mean_entropy.detach()
+                entropy_deficit = torch.relu(
+                    mean_entropy_detached.new_tensor(stage1_config.GTRXL_POLICY_ENTROPY_FLOOR)
+                    - mean_entropy_detached
+                )
+                effective_entropy_coef = (
+                    entropy_coef
+                    + stage1_config.GTRXL_ENTROPY_RECOVERY_MULTIPLIER * entropy_deficit
+                )
 
-            last_policy_loss_t = policy_loss.detach()
-            last_value_loss_t = value_loss.detach()
-            last_entropy_t = mean_entropy.detach()
+                entropy_loss = -mean_entropy
 
-        if epoch_kl_count > 0:
-            avg_kl_t = epoch_kl_acc_t / float(epoch_kl_count)
-            avg_kl = float(avg_kl_t.item())
-            if avg_kl > 1.5 * stage1_config.GTRXL_KL_TARGET:
-                kl_early_stop = True
+                loss = policy_loss + stage1_config.PPO_VALUE_COEF * value_loss + effective_entropy_coef * entropy_loss
+
+                optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(gtrxl_net.parameters(), 0.5)
+                optimizer.step()
+
+
+                with torch.no_grad():
+                    log_ratio = new_logprobs_flat - mb_old_lp_flat
+                    approx_kl_t = ((ratios - 1.0) - log_ratio).mean()
+                epoch_kl_acc_t += approx_kl_t.detach()
+                epoch_kl_count += 1
+
+                last_policy_loss_t = policy_loss.detach()
+                last_value_loss_t = value_loss.detach()
+                last_entropy_t = mean_entropy.detach()
+
+            if epoch_kl_count > 0:
+                avg_kl_t = epoch_kl_acc_t / float(epoch_kl_count)
+                avg_kl = float(avg_kl_t.item())
+                if avg_kl > 1.5 * stage1_config.GTRXL_KL_TARGET:
+                    kl_early_stop = True
+    finally:
+        gtrxl_net.train(was_training)
 
     last_policy_loss = (
         float(last_policy_loss_t.item()) if last_policy_loss_t is not None else 0.0

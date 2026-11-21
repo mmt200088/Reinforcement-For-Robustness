@@ -212,7 +212,7 @@ class BLBStage2LayerwiseEnv:
         self._fusion_option_ids: List[Dict[int, int]] = []
         self._layer_summaries: List[Dict[str, Any]] = []
         self._boosted_overrides: Dict[Tuple[int, int], Dict[str, int]] = {}
-        self._action_obs = np.zeros((self.horizon, self._max_step_dim), dtype=np.float32)
+        self._action_obs = np.full((self.horizon, self._max_step_dim), -1.0, dtype=np.float32)
         self._signal_obs = np.zeros((self.horizon, 4), dtype=np.float32)
 
     @property
@@ -302,7 +302,7 @@ class BLBStage2LayerwiseEnv:
         self._fusion_option_ids = []
         self._layer_summaries = []
         self._boosted_overrides = {}
-        self._action_obs.fill(0.0)
+        self._action_obs.fill(-1.0)
         self._signal_obs.fill(0.0)
         return self._build_obs()
 

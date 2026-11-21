@@ -39,7 +39,7 @@ class TransformerOptEnv:
 
 
         self.mid_gelu_cost = stage1_config.GELU_COST[2]
-        self.mid_softmax_cost = stage1_config.SOFTMAX_COST[4]
+        self.mid_softmax_cost = stage1_config.SOFTMAX_COST[stage1_config.FIXED_SOFTMAX_DEGREE]
         self.expected_cost_per_layer = self.mid_gelu_cost + self.mid_softmax_cost
 
 
@@ -157,7 +157,7 @@ class TransformerOptEnv:
 
 
         cost_saving = (self.max_cost_per_layer - step_cost) / self.max_cost_per_layer
-        cost_reward = stage1_config.REWARD_DENSE_SCALE * cost_saving
+        cost_reward = (stage1_config.REWARD_DENSE_SCALE / max(1, self.total_layers)) * cost_saving
         return cost_reward
 
     def step(self, gelu_action_idx):
@@ -253,8 +253,13 @@ class TransformerOptEnv:
             r_constraint = (r_loss_barrier + r_m1_barrier + r_m2_barrier) / 3.0
 
 
+        is_feasible = (
+            loss <= self.constraint_limits['loss']
+            and m1 >= self.constraint_limits['metric1']
+            and (self.num_metrics == 1 or m2 >= self.constraint_limits['metric2'])
+        )
         cost_saving = (self.baseline_cost - self.accumulated_cost) / self.baseline_cost
-        r_cost = cost_saving * stage1_config.REWARD_COST_WEIGHT
+        r_cost = (cost_saving * stage1_config.REWARD_COST_WEIGHT) if is_feasible else 0.0
 
 
         r_accuracy = r_constraint

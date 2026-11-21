@@ -6,8 +6,8 @@ from copy import deepcopy
 from typing import Any, Mapping
 
 
-POLICY_NETWORK_ID = "shared_gtrxl_small_v1"
-POLICY_RL_VARIANT = "blb_v3_layerwise_robust_shared_gtrxl_small_v1"
+POLICY_NETWORK_ID = "shared_gtrxl_small_v2"
+POLICY_RL_VARIANT = "blb_v3_layerwise_robust_shared_gtrxl_small_v2"
 POLICY_DESCRIPTION = "Small shared GTrXL actor-critic for fresh Stage-2 runs"
 POLICY_ARCHITECTURE = {
     "d_model": 128,

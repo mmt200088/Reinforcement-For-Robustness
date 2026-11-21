@@ -801,7 +801,7 @@ class SearchWorkflow(TrainerCallback):
                 "status": str(
                     best_config.get("selection_status") or "selected"
                 ),
-                "feasible": bool(best_config.get("feasible", True)),
+                "feasible": bool(best_config.get("feasible", False)),
                 "evaluation": best_config.get("evaluation"),
             },
             provenance={
@@ -1091,12 +1091,14 @@ class SearchWorkflow(TrainerCallback):
             base_softmax,
             base_tot_c,
             ):
-        if best_config is None or best_reward < -50:
+        if best_config is None or not bool(best_config.get("feasible", False)):
             return {
                 'gelu': base_gelu.copy(),
                 'softmax': base_softmax.copy(),
                 'cost': base_tot_c,
-                'reward': 0,
+                'reward': 0.0,
+                'feasible': False,
+                'selection_status': 'fallback_cost_reference',
             }, True
         return {
             k: (v.copy() if isinstance(v, np.ndarray) else v)
@@ -1153,7 +1155,7 @@ class SearchWorkflow(TrainerCallback):
             new_entropy = stage1_config.PPO_ENTROPY_END + (
                 stage1_config.PPO_ENTROPY_START - stage1_config.PPO_ENTROPY_END
             ) * cosine_factor
-        new_entropy = max(new_entropy, stage1_config.GTRXL_ENTROPY_LOWER_BOUND)
+        new_entropy = max(new_entropy, stage1_config.PPO_ENTROPY_END)
         self.current_entropy_coef = new_entropy
 
 

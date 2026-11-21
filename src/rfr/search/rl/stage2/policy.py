@@ -32,7 +32,7 @@ class LayerwisePolicyConfig:
     n_heads: int = 4
     n_layers: int = 2
     d_ff: int = 256
-    dropout: float = 0.1
+    dropout: float = 0.0
     step_embed_dim: int = 16
     layer_embed_dim: int = 16
     block_embed_dim: int = 8
@@ -145,7 +145,7 @@ class GRUGate(nn.Module):
         concat = torch.cat([x, y], dim=-1)
         r = torch.sigmoid(self.linear_r(concat))
         z = torch.sigmoid(self.linear_z(concat))
-        h = torch.tanh(self.linear_h(torch.cat([x, r * y], dim=-1)))
+        h = torch.tanh(self.linear_h(torch.cat([r * x, y], dim=-1)))
         return (1.0 - z) * x + z * h
 
 
@@ -197,12 +197,12 @@ class BLBStage2LayerwisePolicy(nn.Module):
 
 
         self.prev_action_embedding = nn.Embedding(
-            cfg.max_step_dim * cfg.max_num_levels,
+            cfg.max_step_dim * (cfg.max_num_levels + 1),
             cfg.prev_action_embed_dim,
         )
         self.register_buffer(
             "_prev_action_slot_offsets",
-            torch.arange(cfg.max_step_dim, dtype=torch.long) * int(cfg.max_num_levels),
+            torch.arange(cfg.max_step_dim, dtype=torch.long) * int(cfg.max_num_levels + 1),
             persistent=False,
         )
         self.register_buffer(
@@ -320,6 +320,8 @@ class BLBStage2LayerwisePolicy(nn.Module):
             ]:
                 if isinstance(layer, nn.Linear):
                     init_fast_linear(layer, gain=float(np.sqrt(2)))
+            nn.init.constant_(block.gate1.linear_z.bias, -2.0)
+            nn.init.constant_(block.gate2.linear_z.bias, -2.0)
         nn.init.normal_(self.prev_action_embedding.weight, mean=0.0, std=0.02)
 
 
@@ -419,7 +421,13 @@ class BLBStage2LayerwisePolicy(nn.Module):
                 seq_len = max(1, min(H, int(truncate_seq_len)))
             else:
                 seq_len = int(current_step.detach().clamp(0, H - 1).item()) + 1
-        prev_actions = torch.zeros(B, seq_len, S, dtype=torch.long, device=device)
+        unvisited_sentinel = int(self.cfg.max_num_levels)
+        prev_actions = torch.full(
+            (B, seq_len, S),
+            unvisited_sentinel,
+            dtype=torch.long,
+            device=device,
+        )
         signal_width = 4
         prev_signals = torch.zeros(
             B, seq_len, signal_width, dtype=state.dtype, device=device,
@@ -430,9 +438,20 @@ class BLBStage2LayerwisePolicy(nn.Module):
             decode_scales = self._action_history_decode_scales.to(
                 device=device, dtype=raw_actions.dtype,
             ).view(1, 1, S)
-            prev_actions = torch.round(raw_actions * decode_scales).long().clamp(
+            decoded = torch.round(raw_actions * decode_scales).long().clamp(
                 min=0,
                 max=max(0, self.cfg.max_num_levels - 1),
+            )
+            step_positions = torch.arange(
+                seq_len, dtype=torch.long, device=device,
+            ).view(1, seq_len, 1)
+            unvisited_mask = (raw_actions < -0.5) | (
+                step_positions >= current_step.view(B, 1, 1)
+            )
+            prev_actions = torch.where(
+                unvisited_mask,
+                torch.full_like(decoded, unvisited_sentinel),
+                decoded,
             )
         cursor += need_actions
         need_signals = H * signal_width
@@ -1125,16 +1144,6 @@ class LayerwiseRolloutBuffer:
                 raise ValueError("all per-slot actor cost rows must share one width")
             costs[index] = values
         costs_t = torch.from_numpy(costs).to(device=device)
-        has_shared_return = [row.actor_shared_return is not None for row in self._buf]
-        if any(has_shared_return):
-            if not all(has_shared_return):
-                raise ValueError("actor shared returns must be set for the whole update window")
-            shared = torch.as_tensor(
-                [float(row.actor_shared_return) for row in self._buf],
-                dtype=scalar_advantages.dtype,
-                device=device,
-            )
-            return shared.unsqueeze(-1) + costs_t
         return (
             scalar_advantages.unsqueeze(-1)
             - costs_t.sum(dim=-1, keepdim=True)
@@ -1317,7 +1326,7 @@ class LayerwisePPOConfig:
     lr: float = 5e-5
     clip_range: float = 0.2
     n_epochs: int = 4
-    minibatch_size: int = 2048
+    minibatch_size: int = 256
     ent_coef: float = 0.01
     value_coef: float = 0.5
     max_grad_norm: float = 0.5
@@ -1387,7 +1396,9 @@ def _factorized_approx_kl(
         raise ValueError("active slot mask must align with per-slot log probabilities")
     active = active_slots.to(dtype=new_log_prob_per_slot.dtype)
     denominator = torch.clamp(active.sum(), min=1.0)
-    return ((old_log_prob_per_slot - new_log_prob_per_slot) * active).sum() / denominator
+    log_ratio = new_log_prob_per_slot - old_log_prob_per_slot
+    kl_k3 = (torch.exp(log_ratio) - 1.0) - log_ratio
+    return (kl_k3 * active).sum() / denominator
 
 
 def _active_slot_entropy_objective(
@@ -1746,237 +1757,252 @@ def layerwise_ppo_update(
         for group in optimizer.param_groups:
             group["lr"] = current_lr
 
-    for _ in range(int(cfg.n_epochs)):
-        epoch_indices = torch.randperm(n, device=device)
-        mb_size = max(1, int(cfg.minibatch_size))
-        for start in range(0, n, mb_size):
-            end = min(n, start + mb_size)
-            mb = epoch_indices[start:end]
-            mb_states = states.index_select(0, mb)
-            mb_actions = actions.index_select(0, mb)
-            mb_slot_masks = slot_masks.index_select(0, mb)
-            mb_levels = levels.index_select(0, mb)
-            mb_level_masks = (
-                None if level_masks is None else level_masks.index_select(0, mb)
-            )
-            mb_prior_scales = prior_scales.index_select(0, mb)
-            if factorized_actor_clip:
-                eval_out = policy.evaluate_action(
-                    mb_states,
-                    mb_actions,
-                    mb_slot_masks,
-                    mb_levels,
-                    action_level_mask=mb_level_masks,
-                    baseline_prior_scale=mb_prior_scales,
-                    return_per_slot_entropy=True,
-                    return_per_slot_log_prob=True,
+    was_training_update = bool(policy.training)
+    policy.eval()
+    try:
+        for _ in range(int(cfg.n_epochs)):
+            epoch_indices = torch.randperm(n, device=device)
+            mb_size = max(1, int(cfg.minibatch_size))
+            epoch_kl_sum_t = torch.zeros((), device=device)
+            epoch_mb_count = 0
+            for start in range(0, n, mb_size):
+                end = min(n, start + mb_size)
+                mb = epoch_indices[start:end]
+                mb_states = states.index_select(0, mb)
+                mb_actions = actions.index_select(0, mb)
+                mb_slot_masks = slot_masks.index_select(0, mb)
+                mb_levels = levels.index_select(0, mb)
+                mb_level_masks = (
+                    None if level_masks is None else level_masks.index_select(0, mb)
                 )
-                (
+                mb_prior_scales = prior_scales.index_select(0, mb)
+                if factorized_actor_clip:
+                    eval_out = policy.evaluate_action(
+                        mb_states,
+                        mb_actions,
+                        mb_slot_masks,
+                        mb_levels,
+                        action_level_mask=mb_level_masks,
+                        baseline_prior_scale=mb_prior_scales,
+                        return_per_slot_entropy=True,
+                        return_per_slot_log_prob=True,
+                    )
+                    (
+                        new_log_probs,
+                        entropy,
+                        value,
+                        entropy_per_slot,
+                        new_log_probs_per_slot,
+                    ) = eval_out
+                else:
+                    eval_out = policy.evaluate_action(
+                        mb_states,
+                        mb_actions,
+                        mb_slot_masks,
+                        mb_levels,
+                        action_level_mask=mb_level_masks,
+                        baseline_prior_scale=mb_prior_scales,
+                        return_per_slot_entropy=True,
+                    )
+                    new_log_probs, entropy, value, entropy_per_slot = eval_out
+                    new_log_probs_per_slot = None
+                old_lp = old_log_probs.index_select(0, mb)
+                old_value = old_values.index_select(0, mb)
+                ret = returns.index_select(0, mb)
+                adv = (
+                    factorized_actor_advantages.index_select(0, mb)
+                    if factorized_actor_advantages is not None
+                    else advantages.index_select(0, mb)
+                )
+                if factorized_actor_clip:
+                    old_lp_per_slot = old_log_probs_per_slot.index_select(0, mb)
+                    policy_loss, ratio = _factorized_clipped_policy_loss(
+                        new_log_probs_per_slot,
+                        old_lp_per_slot,
+                        adv,
+                        mb_slot_masks,
+                        clip_range=cfg.clip_range,
+                    )
+                else:
+                    old_lp_per_slot = None
+                    ratio = torch.exp(new_log_probs - old_lp)
+                    unclipped = ratio * adv
+                    clipped = torch.clamp(ratio, 1.0 - cfg.clip_range, 1.0 + cfg.clip_range) * adv
+                    policy_loss = -torch.min(unclipped, clipped).mean()
+                if normalize_returns:
+                    value_target = return_normalizer.normalize(ret)
+                    value_pred = return_normalizer.normalize(value)
+                    old_value_pred = return_normalizer.normalize(old_value)
+                else:
+                    value_target = ret
+                    value_pred = value
+                    old_value_pred = old_value
+                clipped_value = old_value_pred + torch.clamp(
+                    value_pred - old_value_pred,
+                    -float(getattr(cfg, "value_clip_range", 1.0)),
+                    float(getattr(cfg, "value_clip_range", 1.0)),
+                )
+                value_loss_raw = F.huber_loss(
+                    value_pred,
+                    value_target,
+                    delta=1.0,
+                    reduction="none",
+                )
+                value_loss_clipped = F.huber_loss(
+                    clipped_value,
+                    value_target,
+                    delta=1.0,
+                    reduction="none",
+                )
+                value_loss = torch.max(value_loss_raw, value_loss_clipped).mean()
+                entropy_mean = entropy.mean()
+                if (
+                        factorized_actor_clip
+                        and bool(getattr(cfg, "entropy_average_active_slots", False))
+                ):
+                    entropy_objective = _active_slot_entropy_objective(
+                        entropy_per_slot,
+                        mb_levels,
+                        mb_slot_masks,
+                        normalize_by_levels=bool(getattr(
+                            cfg, "entropy_normalize_active_slots", False,
+                        )),
+                    )
+                else:
+                    entropy_objective = entropy_mean
+                entropy_recovery_delta = torch.zeros((), device=device)
+                if bool(getattr(cfg, "per_slot_entropy_recovery", True)):
+                    mb_slot_masks_float = mb_slot_masks.float()
+                    mb_levels_float = mb_levels.float().clamp_min(1.0)
+                    entropy_floor = (
+                        float(getattr(cfg, "per_slot_entropy_floor_frac", 0.22))
+                        * torch.log(mb_levels_float)
+                        * mb_slot_masks_float
+                    )
+                    entropy_deficit = (
+                        torch.relu(entropy_floor - entropy_per_slot) * mb_slot_masks_float
+                    )
+                    denom = torch.clamp(mb_slot_masks_float.sum(), min=1.0)
+                    entropy_recovery_delta = entropy_deficit.sum() / denom
+                if factorized_actor_clip:
+                    loss = (
+                        policy_loss
+                        + cfg.value_coef * value_loss
+                        - effective_ent_coef * entropy_objective
+                        + float(getattr(cfg, "per_slot_entropy_recovery_multiplier", 6.0))
+                        * entropy_recovery_delta
+                    )
+                else:
+                    loss = (
+                        policy_loss
+                        + cfg.value_coef * value_loss
+                        - effective_ent_coef * entropy_mean
+                        + float(getattr(cfg, "per_slot_entropy_recovery_multiplier", 6.0))
+                        * entropy_recovery_delta
+                    )
+                finite_tensors = (
                     new_log_probs,
                     entropy,
                     value,
-                    entropy_per_slot,
-                    new_log_probs_per_slot,
-                ) = eval_out
-            else:
-                eval_out = policy.evaluate_action(
-                    mb_states,
-                    mb_actions,
-                    mb_slot_masks,
-                    mb_levels,
-                    action_level_mask=mb_level_masks,
-                    baseline_prior_scale=mb_prior_scales,
-                    return_per_slot_entropy=True,
-                )
-                new_log_probs, entropy, value, entropy_per_slot = eval_out
-                new_log_probs_per_slot = None
-            old_lp = old_log_probs.index_select(0, mb)
-            old_value = old_values.index_select(0, mb)
-            ret = returns.index_select(0, mb)
-            adv = (
-                factorized_actor_advantages.index_select(0, mb)
-                if factorized_actor_advantages is not None
-                else advantages.index_select(0, mb)
-            )
-            if factorized_actor_clip:
-                old_lp_per_slot = old_log_probs_per_slot.index_select(0, mb)
-                policy_loss, ratio = _factorized_clipped_policy_loss(
-                    new_log_probs_per_slot,
-                    old_lp_per_slot,
-                    adv,
-                    mb_slot_masks,
-                    clip_range=cfg.clip_range,
-                )
-            else:
-                old_lp_per_slot = None
-                ratio = torch.exp(new_log_probs - old_lp)
-                unclipped = ratio * adv
-                clipped = torch.clamp(ratio, 1.0 - cfg.clip_range, 1.0 + cfg.clip_range) * adv
-                policy_loss = -torch.min(unclipped, clipped).mean()
-            if normalize_returns:
-                value_target = return_normalizer.normalize(ret)
-                value_pred = return_normalizer.normalize(value)
-                old_value_pred = return_normalizer.normalize(old_value)
-            else:
-                value_target = ret
-                value_pred = value
-                old_value_pred = old_value
-            clipped_value = old_value_pred + torch.clamp(
-                value_pred - old_value_pred,
-                -float(getattr(cfg, "value_clip_range", 1.0)),
-                float(getattr(cfg, "value_clip_range", 1.0)),
-            )
-            value_loss_raw = F.huber_loss(
-                value_pred,
-                value_target,
-                delta=1.0,
-                reduction="none",
-            )
-            value_loss_clipped = F.huber_loss(
-                clipped_value,
-                value_target,
-                delta=1.0,
-                reduction="none",
-            )
-            value_loss = torch.max(value_loss_raw, value_loss_clipped).mean()
-            entropy_mean = entropy.mean()
-            if (
-                    factorized_actor_clip
-                    and bool(getattr(cfg, "entropy_average_active_slots", False))
-            ):
-                entropy_objective = _active_slot_entropy_objective(
-                    entropy_per_slot,
-                    mb_levels,
-                    mb_slot_masks,
-                    normalize_by_levels=bool(getattr(
-                        cfg, "entropy_normalize_active_slots", False,
-                    )),
-                )
-            else:
-                entropy_objective = entropy_mean
-            entropy_recovery_delta = torch.zeros((), device=device)
-            if bool(getattr(cfg, "per_slot_entropy_recovery", True)):
-                mb_slot_masks_float = mb_slot_masks.float()
-                mb_levels_float = mb_levels.float().clamp_min(1.0)
-                entropy_floor = (
-                    float(getattr(cfg, "per_slot_entropy_floor_frac", 0.22))
-                    * torch.log(mb_levels_float)
-                    * mb_slot_masks_float
-                )
-                entropy_deficit = (
-                    torch.relu(entropy_floor - entropy_per_slot) * mb_slot_masks_float
-                )
-                denom = torch.clamp(mb_slot_masks_float.sum(), min=1.0)
-                entropy_recovery_delta = entropy_deficit.sum() / denom
-            if factorized_actor_clip:
-                loss = (
-                    policy_loss
-                    + cfg.value_coef * value_loss
-                    - effective_ent_coef * entropy_objective
-                    - float(getattr(cfg, "per_slot_entropy_recovery_multiplier", 6.0))
-                    * entropy_recovery_delta
-                )
-            else:
-                loss = (
-                    policy_loss
-                    + cfg.value_coef * value_loss
-                    - effective_ent_coef * entropy_mean
-                    - float(getattr(cfg, "per_slot_entropy_recovery_multiplier", 6.0))
-                    * entropy_recovery_delta
-                )
-            finite_tensors = (
-                new_log_probs,
-                entropy,
-                value,
-                ratio,
-                policy_loss,
-                value_loss,
-                entropy_mean,
-                entropy_objective,
-                entropy_recovery_delta,
-                loss,
-            )
-            finite_checks = torch.stack([
-                torch.isfinite(t).all().reshape(()) for t in finite_tensors
-            ])
-            if not bool(finite_checks.all().item()):
-                nonfinite_minibatches += 1
-                kl_early_stop = True
-                optimizer.zero_grad(set_to_none=True)
-                _backoff_after_nonfinite()
-                break
-            optimizer.zero_grad(set_to_none=True)
-            if not shared_gradient_measured:
-                shared_gradient_diagnostics = _shared_gradient_diagnostics(
-                    policy,
+                    ratio,
                     policy_loss,
-                    float(cfg.value_coef) * value_loss,
+                    value_loss,
+                    entropy_mean,
+                    entropy_objective,
+                    entropy_recovery_delta,
+                    loss,
                 )
-                shared_gradient_measured = True
-            loss.backward()
-            if cfg.max_grad_norm is not None and cfg.max_grad_norm > 0:
-                grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
-                if not bool(torch.isfinite(grad_norm).item()):
+                finite_checks = torch.stack([
+                    torch.isfinite(t).all().reshape(()) for t in finite_tensors
+                ])
+                if not bool(finite_checks.all().item()):
                     nonfinite_minibatches += 1
                     kl_early_stop = True
                     optimizer.zero_grad(set_to_none=True)
                     _backoff_after_nonfinite()
                     break
-                preclip_grad_norms.append(float(grad_norm.item()))
-            else:
-                finite_grads = [
-                    parameter.grad.detach().float()
-                    for parameter in policy.parameters()
-                    if parameter.grad is not None
-                ]
-                if finite_grads:
-                    grad_sq = sum(grad.square().sum() for grad in finite_grads)
-                    preclip_grad_norms.append(float(torch.sqrt(grad_sq).item()))
-            optimizer.step()
-            with torch.no_grad():
-                if factorized_actor_clip:
-                    active_clip_mask = mb_slot_masks.float()
-                    clip_frac_t = (
-                        (torch.abs(ratio - 1.0) > cfg.clip_range).float()
-                        * active_clip_mask
-                    ).sum() / torch.clamp(active_clip_mask.sum(), min=1.0)
-                else:
-                    clip_frac_t = ((torch.abs(ratio - 1.0) > cfg.clip_range).float()).mean()
-                if factorized_actor_clip:
-                    approx_kl_t = _factorized_approx_kl(
-                        new_log_probs_per_slot,
-                        old_lp_per_slot,
-                        mb_slot_masks,
+                optimizer.zero_grad(set_to_none=True)
+                if not shared_gradient_measured:
+                    shared_gradient_diagnostics = _shared_gradient_diagnostics(
+                        policy,
+                        policy_loss,
+                        float(cfg.value_coef) * value_loss,
                     )
+                    shared_gradient_measured = True
+                loss.backward()
+                if cfg.max_grad_norm is not None and cfg.max_grad_norm > 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
+                    if not bool(torch.isfinite(grad_norm).item()):
+                        nonfinite_minibatches += 1
+                        kl_early_stop = True
+                        optimizer.zero_grad(set_to_none=True)
+                        _backoff_after_nonfinite()
+                        break
+                    preclip_grad_norms.append(float(grad_norm.item()))
                 else:
-                    approx_kl_t = (old_lp - new_log_probs).mean()
-                active_float = mb_slot_masks.float()
-                slot_observation_count += active_float.sum(dim=0)
-                slot_entropy_sum += (entropy_per_slot * active_float).sum(dim=0)
-                if factorized_actor_clip:
-                    slot_delta = (old_lp_per_slot - new_log_probs_per_slot) * active_float
-                    slot_kl_sum += slot_delta.sum(dim=0)
-                    slot_clip_sum += (
-                        (torch.abs(ratio - 1.0) > cfg.clip_range).float()
-                        * active_float
-                    ).sum(dim=0)
-            metrics_sum_t["policy_loss"] += policy_loss.detach()
-            metrics_sum_t["value_loss"] += value_loss.detach()
-            metrics_sum_t["entropy"] += entropy_mean.detach()
-            metrics_sum_t["clip_fraction"] += clip_frac_t.detach()
-            metrics_sum_t["approx_kl"] += approx_kl_t.detach()
-            metrics_sum_t["entropy_recovery_delta"] += entropy_recovery_delta.detach()
-            n_minibatches += 1
-        n_seen = max(1, int(n_minibatches))
-        epoch_avg_kl_t = metrics_sum_t["approx_kl"] / float(n_seen)
-        if nonfinite_minibatches > 0:
-            break
-        if (
-                bool(getattr(cfg, "use_kl_early_stop", True))
-                and float(epoch_avg_kl_t.item()) > 1.5 * float(getattr(cfg, "kl_target", 0.02))
-        ):
-            kl_early_stop = True
-            break
+                    finite_grads = [
+                        parameter.grad.detach().float()
+                        for parameter in policy.parameters()
+                        if parameter.grad is not None
+                    ]
+                    if finite_grads:
+                        grad_sq = sum(grad.square().sum() for grad in finite_grads)
+                        preclip_grad_norms.append(float(torch.sqrt(grad_sq).item()))
+                optimizer.step()
+                with torch.no_grad():
+                    if factorized_actor_clip:
+                        active_clip_mask = mb_slot_masks.float()
+                        clip_frac_t = (
+                            (torch.abs(ratio - 1.0) > cfg.clip_range).float()
+                            * active_clip_mask
+                        ).sum() / torch.clamp(active_clip_mask.sum(), min=1.0)
+                    else:
+                        clip_frac_t = ((torch.abs(ratio - 1.0) > cfg.clip_range).float()).mean()
+                    if factorized_actor_clip:
+                        approx_kl_t = _factorized_approx_kl(
+                            new_log_probs_per_slot,
+                            old_lp_per_slot,
+                            mb_slot_masks,
+                        )
+                    else:
+                        log_ratio_joint = new_log_probs - old_lp
+                        approx_kl_t = (
+                            (torch.exp(log_ratio_joint) - 1.0) - log_ratio_joint
+                        ).mean()
+                    active_float = mb_slot_masks.float()
+                    slot_observation_count += active_float.sum(dim=0)
+                    slot_entropy_sum += (entropy_per_slot * active_float).sum(dim=0)
+                    if factorized_actor_clip:
+                        slot_log_ratio = new_log_probs_per_slot - old_lp_per_slot
+                        slot_delta = (
+                            ((torch.exp(slot_log_ratio) - 1.0) - slot_log_ratio)
+                            * active_float
+                        )
+                        slot_kl_sum += slot_delta.sum(dim=0)
+                        slot_clip_sum += (
+                            (torch.abs(ratio - 1.0) > cfg.clip_range).float()
+                            * active_float
+                        ).sum(dim=0)
+                metrics_sum_t["policy_loss"] += policy_loss.detach()
+                metrics_sum_t["value_loss"] += value_loss.detach()
+                metrics_sum_t["entropy"] += entropy_mean.detach()
+                metrics_sum_t["clip_fraction"] += clip_frac_t.detach()
+                metrics_sum_t["approx_kl"] += approx_kl_t.detach()
+                metrics_sum_t["entropy_recovery_delta"] += entropy_recovery_delta.detach()
+                epoch_kl_sum_t += approx_kl_t.detach()
+                epoch_mb_count += 1
+                n_minibatches += 1
+            if nonfinite_minibatches > 0:
+                break
+            epoch_avg_kl_t = epoch_kl_sum_t / float(max(1, epoch_mb_count))
+            if (
+                    bool(getattr(cfg, "use_kl_early_stop", True))
+                    and float(epoch_avg_kl_t.item()) > 1.5 * float(getattr(cfg, "kl_target", 0.02))
+            ):
+                kl_early_stop = True
+                break
+    finally:
+        policy.train(was_training_update)
 
     n_mb = max(1, n_minibatches)
     avg_kl_t = metrics_sum_t["approx_kl"] / float(n_mb)

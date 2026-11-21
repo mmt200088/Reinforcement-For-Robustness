@@ -3357,24 +3357,10 @@ def train_layerwise(
             ppo_resource_score=ppo_resource_score,
             layer_resource_rewards=layer_resource_rewards,
         )
-        zero_slot_resources = (
-            (0.0,) * len(LAYERWISE_SLOT_NAMES),
-        ) * horizon
-        actor_slot_resources = (
-            slot_resource_rewards if reward_priority == 3 else zero_slot_resources
-        )
-        actor_shared_return = (
-            episode_reward - ppo_resource_score
-            if reward_priority == 3 else episode_reward
-        )
-        for transition_index, reward_delta, per_slot_resource in zip(
-                transition_indices, redistributed_rewards, actor_slot_resources,
+        for transition_index, reward_delta in zip(
+                transition_indices, redistributed_rewards,
         ):
             rollout_buffer.add_reward_at(transition_index, reward_delta)
-            rollout_buffer.set_actor_cost_at(transition_index, per_slot_resource)
-            rollout_buffer.set_actor_shared_return_at(
-                transition_index, actor_shared_return,
-            )
         raw_trials = (
             None
             if invalid_terminal

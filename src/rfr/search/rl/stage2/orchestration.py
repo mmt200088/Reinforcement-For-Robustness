@@ -810,7 +810,7 @@ def _run_layerwise_training_branch(
     )
     requested_total_episodes = int(train_cfg.total_episodes)
     resolve_layerwise_episode_budget(requested_total_episodes, 0)
-    algorithm_revision = "network_weighted_hml_max_episodes_v13"
+    algorithm_revision = "network_weighted_hml_max_episodes_v14"
     policy_network_id = POLICY_NETWORK_ID
     policy_architecture = policy_network_architecture()
     rl_variant = POLICY_RL_VARIANT
@@ -843,8 +843,8 @@ def _run_layerwise_training_branch(
     layerwise_ppo_mode = {
         "factorized_actor_clip": True,
         "behavior_log_prob_source": "sampling_time_per_slot_v1",
-        "actor_credit_mode": "shared_constraint_plus_separable_axis_resource",
-        "actor_advantage_normalization": "per_slot_center_shared_scale_v1",
+        "actor_credit_mode": "scalar_gae",
+        "actor_advantage_normalization": "global_gae_std_v1",
         "entropy_average_active_slots": True,
         "entropy_normalize_active_slots": True,
     }
