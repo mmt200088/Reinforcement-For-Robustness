@@ -346,11 +346,7 @@ def _collect_robust_baseline_reference(
 
     original_trials = getattr(base_env.env_cfg, "num_trials_per_step", 1)
     original_probe_seed = getattr(base_env, "probe_noise_seed", None)
-    reward_weights = getattr(base_env, "reward_weights", None)
-    original_reward_design = (
-        getattr(reward_weights, "reward_design", None)
-        if reward_weights is not None else None
-    )
+    original_skip_reward = bool(getattr(base_env, "_skip_terminal_reward", False))
     had_statistical_reference = hasattr(base_env, "statistical_reference")
     original_statistical_reference = getattr(base_env, "statistical_reference", None)
     action = np.asarray(baseline_action_vec, dtype=np.int64).reshape(-1).copy()
@@ -358,11 +354,7 @@ def _collect_robust_baseline_reference(
     raw_groups: List[Dict[str, Any]] = []
 
     try:
-        if (
-                reward_weights is not None
-                and str(original_reward_design).strip().lower() == "robust_constrained"
-        ):
-            reward_weights.reward_design = "stage1_aligned"
+        base_env._skip_terminal_reward = True
         if had_statistical_reference:
             base_env.statistical_reference = None
         required_groups = int(baseline_groups)
@@ -474,8 +466,7 @@ def _collect_robust_baseline_reference(
         finally:
             base_env.env_cfg.num_trials_per_step = original_trials
             base_env.probe_noise_seed = original_probe_seed
-            if reward_weights is not None and original_reward_design is not None:
-                reward_weights.reward_design = original_reward_design
+            base_env._skip_terminal_reward = original_skip_reward
             if had_statistical_reference:
                 base_env.statistical_reference = original_statistical_reference
 
@@ -4041,7 +4032,6 @@ def _build_stage2_materialization_env(
             borderline_retest_trials_multiplier=1,
         ),
     )
-    base_env.pareto_cost_archive = None
     base_env.sync_degree_vectors_from_model()
     return {
         "base_env": base_env,
@@ -4185,7 +4175,6 @@ def _run_layerwise_via_runner_locked(
         BLBStatusBoard,
     )
     from rfr.search.runtime.probe_runner import enable_cuda_reward_probe_fast_math
-    from rfr.search.rl.stage2.reward import ParetoCostArchive
     from rfr.search.rl.stage2.entrypoint import resolve_blb_persistence_dir
 
 
@@ -4829,12 +4818,11 @@ def _run_layerwise_via_runner_locked(
         f"avg_k={baseline.avg_k:.2f}",
         f"指标基线（baseline metrics）："
         f"loss={baseline.loss_mean:.4f}, m1={baseline.metric1_mean:.4f}, m2={baseline.metric2_mean:.4f}",
-        f"奖励权重（reward weights, v2-style rdv2）："
-        f"cost_weight={weights.cost_weight:.4g}, lambda_stab={weights.lambda_stab:.4g}, "
-        f"invalid_penalty={weights.invalid_penalty:.4g}, "
-        f"clip=[{weights.reward_clip_min:.1f}, {weights.reward_clip_max:.1f}], "
-        f"tier=[{weights.tier_metric_bonus:.1f}, +{weights.tier_stability_bonus:.1f}], "
-        f"baseline_metric1={weights.baseline_metric1:.4f}",
+        f"奖励设计（reward design）："
+        f"{weights.reward_design}, "
+        f"baseline_metric1={weights.baseline_metric1:.4f}, "
+        f"baseline_metric2={weights.baseline_metric2:.4f}, "
+        f"stab_tolerance={weights.stab_tolerance:.4g}",
         f"硬约束阈值（acc=hard, stab=soft cap for excess penalty）："
         f"m1_threshold={base_env.acc_threshold:.4f}, "
         f"m2_threshold={float(base_env.acc_threshold_m2):.4f}, "
@@ -4843,13 +4831,6 @@ def _run_layerwise_via_runner_locked(
         f"{stab_threshold_loss:.4f}/{stab_threshold_m1:.4f}/{stab_threshold_m2:.4f}",
         f"static_skeletons archive：{ss_baseline_obj.archive_path}",
     ])
-
-
-    base_env.pareto_cost_archive = ParetoCostArchive(baseline=baseline)
-    log(
-        f"  {bullet} Adaptive scalar cost reward：P1/P2 不吃 cost；P3 中 "
-        f"fusion/K 使用区间式 boost，total_bits 使用弱线性项；Pareto frontier 仅用于诊断/探索统计。"
-    )
 
     from rfr.preparation.fusion.count_map import FusionCountMap
 

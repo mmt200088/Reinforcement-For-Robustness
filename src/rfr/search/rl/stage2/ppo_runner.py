@@ -2830,7 +2830,6 @@ def _collect_layerwise_episode(
             _policy_input(slot_mask[None, ...], device),
             _policy_input(levels[None, ...], device),
             deterministic=False,
-            baseline_prior_scale=0.0,
             return_per_slot_log_prob=True,
         )
         if len(sample_out) != 4:
@@ -2868,7 +2867,6 @@ def _collect_layerwise_episode(
             value=value,
             reward=0.0,
             done=bool(done),
-            baseline_prior_scale=0.0,
         )
         transition_indices.append(int(transition_index))
         entropy_samples.append({

@@ -40,7 +40,6 @@ class LayerwisePolicyConfig:
     cont_proj_dim: int = 64
     actor_dim: int = 64
     critic_dim: int = 64
-    default_prior_scale: float = 0.0
 
     def __post_init__(self) -> None:
         for key, value in POLICY_ARCHITECTURE.items():
@@ -275,25 +274,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
         self.return_normalizer = RunningMeanStd()
         self._ppo_lr_scale = 1.0
         self._ppo_last_avg_kl = -1.0
-        self.default_prior_scale = float(cfg.default_prior_scale)
-        self.register_buffer(
-            "_preferred_per_slot_idx",
-            torch.full((cfg.max_step_dim,), -1, dtype=torch.long),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_preferred_prior_template",
-            torch.zeros(cfg.max_step_dim, cfg.max_num_levels, dtype=torch.float32),
-            persistent=False,
-        )
-
-
-        self.register_buffer(
-            "_slot_exploration_epsilon",
-            torch.zeros(cfg.max_step_dim, dtype=torch.float32),
-            persistent=False,
-        )
-        self._slot_exploration_enabled = False
         self._causal_mask_cache: Dict[Tuple[int, torch.device], torch.Tensor] = {}
         self._init_weights()
 
@@ -515,67 +495,9 @@ class BLBStage2LayerwisePolicy(nn.Module):
     def _critic_value(self, shared_hidden: torch.Tensor) -> torch.Tensor:
         return self.value_head(shared_hidden).squeeze(-1)
 
-    def _coerce_prior_scale(
-            self,
-            baseline_prior_scale: Optional[Any],
-            *,
-            batch_size: int,
-            device: torch.device,
-            dtype: torch.dtype,
-            ) -> torch.Tensor:
-        if baseline_prior_scale is None:
-            baseline_prior_scale = float(self.default_prior_scale)
-        if isinstance(baseline_prior_scale, torch.Tensor):
-            scale = baseline_prior_scale.to(device=device, dtype=dtype).reshape(-1)
-        else:
-            scale = torch.full(
-                (batch_size,),
-                float(baseline_prior_scale),
-                device=device,
-                dtype=dtype,
-            )
-        if scale.numel() == 1 and batch_size != 1:
-            scale = scale.expand(batch_size)
-        if scale.numel() != batch_size:
-            raise ValueError(
-                f"baseline_prior_scale has {scale.numel()} values for batch {batch_size}"
-            )
-        return scale.view(batch_size, 1, 1)
-
-    def _refresh_preferred_prior_template(self) -> None:
-        template = torch.zeros_like(self._preferred_prior_template)
-        preferred = self._preferred_per_slot_idx
-        valid = (preferred >= 0) & (preferred < int(self.cfg.max_num_levels))
-        if bool(valid.any()):
-            slot_idx = torch.arange(
-                int(self.cfg.max_step_dim),
-                device=preferred.device,
-                dtype=torch.long,
-            )
-            template[slot_idx[valid], preferred[valid]] = 1.0
-        self._preferred_prior_template.copy_(template)
-
-    def _baseline_prior_logits(
-            self,
-            *,
-            batch_size: int,
-            device: torch.device,
-            dtype: torch.dtype,
-            baseline_prior_scale: Optional[Any],
-            ) -> torch.Tensor:
-        scale = self._coerce_prior_scale(
-            baseline_prior_scale,
-            batch_size=batch_size,
-            device=device,
-            dtype=dtype,
-        )
-        template = self._preferred_prior_template.to(device=device, dtype=dtype)
-        return template.unsqueeze(0) * scale
-
     def forward(
             self,
             state: torch.Tensor,
-            baseline_prior_scale: Optional[Any] = None,
             *,
             truncate_to_current: bool = False,
             truncate_seq_len: Optional[int] = None,
@@ -597,12 +519,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
         actor_feat = self.actor_head(h)
         logits = torch.einsum("ba,sla->bsl", actor_feat, self.slot_head_weight)
         logits = logits + self.slot_head_bias.unsqueeze(0)
-        logits = logits + self._baseline_prior_logits(
-            batch_size=int(logits.shape[0]),
-            device=logits.device,
-            dtype=logits.dtype,
-            baseline_prior_scale=baseline_prior_scale,
-        )
         value = self._critic_value(h)
         return logits, value
 
@@ -673,7 +589,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
             generator: Optional[torch.Generator] = None,
             action_level_mask: Optional[torch.Tensor] = None,
             logit_mask: Optional[torch.Tensor] = None,
-            baseline_prior_scale: Optional[Any] = None,
             return_per_slot_log_prob: bool = False,
             truncate_to_current: bool = False,
             truncate_seq_len: Optional[int] = None,
@@ -689,7 +604,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
         """
         logits, value = self.forward(
             state,
-            baseline_prior_scale=baseline_prior_scale,
             truncate_to_current=bool(truncate_to_current),
             truncate_seq_len=truncate_seq_len,
         )
@@ -742,7 +656,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
             per_slot_num_levels: torch.Tensor,
             action_level_mask: Optional[torch.Tensor] = None,
             logit_mask: Optional[torch.Tensor] = None,
-            baseline_prior_scale: Optional[Any] = None,
             return_per_slot_entropy: bool = False,
             return_per_slot_log_prob: bool = False,
             truncate_to_current: bool = False,
@@ -753,7 +666,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
         """
         logits, value = self.forward(
             state,
-            baseline_prior_scale=baseline_prior_scale,
             truncate_to_current=bool(truncate_to_current),
             truncate_seq_len=truncate_seq_len,
         )
@@ -783,44 +695,14 @@ class BLBStage2LayerwisePolicy(nn.Module):
             return log_prob, entropy, value, log_prob_per_slot
         return log_prob, entropy, value
 
-    def set_slot_exploration_epsilon(self, eps_per_slot) -> None:
-        """Install the ADR-012 per-slot exploration floor (0 = off)."""
-        eps = torch.as_tensor(list(eps_per_slot), dtype=torch.float32)
-        if eps.numel() != self.cfg.max_step_dim:
-            raise ValueError(
-                f"eps length {eps.numel()} != max_step_dim {self.cfg.max_step_dim}"
-            )
-        if bool((eps < 0).any()) or bool((eps >= 1).any()):
-            raise ValueError("exploration epsilon must be in [0, 1)")
-        self._slot_exploration_enabled = bool((eps > 0).any().item())
-        with torch.no_grad():
-            self._slot_exploration_epsilon.copy_(eps.to(self._slot_exploration_epsilon.device))
-
     def _action_dist(
             self,
             logits: torch.Tensor,
             safe_logits: torch.Tensor,
             ) -> torch.distributions.Categorical:
-        """Categorical over masked logits, with the ADR-012 epsilon mixture.
-
-        ``logits`` still carries -inf on masked levels (defines the uniform
-        support); ``safe_logits`` is the NaN-safe version used for softmax.
-        With all epsilons 0 this reduces exactly to Categorical(safe_logits).
-        """
-        if not self._slot_exploration_enabled:
-            return torch.distributions.Categorical(logits=safe_logits)
-        eps = self._slot_exploration_epsilon
-        probs = torch.softmax(safe_logits, dim=-1)
-        allowed = torch.isfinite(logits).float()
-        denom = allowed.sum(dim=-1, keepdim=True)
-
-
-        uniform = torch.where(
-            denom > 0, allowed / denom.clamp(min=1.0),
-            torch.full_like(allowed, 1.0 / float(allowed.shape[-1])),
-        )
-        e = eps.view(1, -1, 1).to(probs.dtype)
-        return torch.distributions.Categorical(probs=(1.0 - e) * probs + e * uniform)
+        """Categorical distribution over masked logits."""
+        _ = logits
+        return torch.distributions.Categorical(logits=safe_logits)
 
     def set_initial_slot_probabilities(
             self,
@@ -888,11 +770,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
                     dtype=self.slot_head_bias.dtype,
                     device=self.slot_head_bias.device,
                 )
-            self._preferred_per_slot_idx.fill_(-1)
-            self._refresh_preferred_prior_template()
-            self.default_prior_scale = 0.0
-            self._slot_exploration_epsilon.zero_()
-            self._slot_exploration_enabled = False
 
     def ppo_aux_state_dict(self) -> Dict[str, Any]:
         """State not owned by ``nn.Module.state_dict`` but needed for resume."""
@@ -900,8 +777,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
             "return_normalizer": self.return_normalizer.state_dict(),
             "ppo_lr_scale": float(self._ppo_lr_scale),
             "ppo_last_avg_kl": float(self._ppo_last_avg_kl),
-            "default_prior_scale": float(self.default_prior_scale),
-            "preferred_per_slot_idx": self._preferred_per_slot_idx.detach().cpu().tolist(),
         }
 
     def load_ppo_aux_state_dict(self, state: Optional[Mapping[str, Any]]) -> None:
@@ -910,15 +785,6 @@ class BLBStage2LayerwisePolicy(nn.Module):
         self.return_normalizer.load_state_dict(state.get("return_normalizer"))
         self._ppo_lr_scale = float(state.get("ppo_lr_scale", self._ppo_lr_scale))
         self._ppo_last_avg_kl = float(state.get("ppo_last_avg_kl", self._ppo_last_avg_kl))
-        self.default_prior_scale = float(
-            state.get("default_prior_scale", self.default_prior_scale)
-        )
-        preferred = state.get("preferred_per_slot_idx")
-        if preferred is not None:
-            arr = torch.as_tensor(preferred, dtype=torch.long, device=self._preferred_per_slot_idx.device)
-            if arr.numel() == self._preferred_per_slot_idx.numel():
-                self._preferred_per_slot_idx.copy_(arr.view_as(self._preferred_per_slot_idx))
-                self._refresh_preferred_prior_template()
 
 
 @dataclass
@@ -934,9 +800,7 @@ class LayerwiseTransition:
     log_prob_per_slot: Optional[Any] = None
 
     action_level_mask: Optional[np.ndarray] = None
-    baseline_prior_scale: float = 0.0
     actor_cost_per_slot: Optional[np.ndarray] = None
-    actor_shared_return: Optional[float] = None
 
 
 def _compute_gae_from_arrays(
@@ -1042,7 +906,6 @@ class LayerwiseRolloutBuffer:
             reward: float,
             done: bool,
             log_prob_per_slot: Optional[Any] = None,
-            baseline_prior_scale: float = 0.0,
             ) -> int:
         """Append one transition.
 
@@ -1085,7 +948,6 @@ class LayerwiseRolloutBuffer:
             reward=float(reward),
             done=bool(done),
             log_prob_per_slot=behavior_log_prob_per_slot,
-            baseline_prior_scale=float(baseline_prior_scale),
         ))
         return len(self._buf) - 1
 
@@ -1113,16 +975,6 @@ class LayerwiseRolloutBuffer:
         if np.any(values[~transition.slot_mask] != 0.0):
             raise ValueError("inactive action slots cannot receive actor cost credit")
         transition.actor_cost_per_slot = values.copy()
-
-    def set_actor_shared_return_at(self, index: int, shared_return: float) -> None:
-        """Attach the terminal constraint return shared by all action factors."""
-        idx = int(index)
-        if idx < 0 or idx >= len(self._buf):
-            raise IndexError(f"transition index {idx} out of range")
-        value = float(shared_return)
-        if not math.isfinite(value):
-            raise ValueError("actor shared return must be finite")
-        self._buf[idx].actor_shared_return = value
 
     def factorized_actor_advantages(
             self,
@@ -1226,7 +1078,7 @@ class LayerwiseRolloutBuffer:
             ):
         """Pack everything into batched tensors. Returns:
             states, actions, slot_masks, per_slot_num_levels, level_masks,
-            old_log_probs, old_values, returns, advantages, baseline_prior_scales
+            old_log_probs, old_values, returns, advantages
         """
         if not self._buf:
             raise RuntimeError("LayerwiseRolloutBuffer is empty")
@@ -1238,7 +1090,6 @@ class LayerwiseRolloutBuffer:
             level_masks,
             rewards,
             dones,
-            prior_scales,
         ) = self._pack_numpy_arrays()
         log_probs_t = _pack_transition_scalar_tensors(self._buf, "log_prob", device)
         old_values_t = _pack_transition_scalar_tensors(self._buf, "value", device)
@@ -1264,7 +1115,6 @@ class LayerwiseRolloutBuffer:
             old_values_t,
             returns,
             advantages,
-            torch.from_numpy(prior_scales).to(device),
         )
 
     def _pack_numpy_arrays(
@@ -1275,7 +1125,6 @@ class LayerwiseRolloutBuffer:
                 np.ndarray,
                 np.ndarray,
                 Optional[np.ndarray],
-                np.ndarray,
                 np.ndarray,
                 np.ndarray,
             ]:
@@ -1290,7 +1139,6 @@ class LayerwiseRolloutBuffer:
         levels = np.empty((n,) + tuple(first.per_slot_num_levels.shape), dtype=np.int64)
         rewards = np.empty(n, dtype=np.float32)
         dones = np.empty(n, dtype=bool)
-        prior_scales = np.empty(n, dtype=np.float32)
 
         level_masks = None
 
@@ -1301,7 +1149,6 @@ class LayerwiseRolloutBuffer:
             levels[i] = t.per_slot_num_levels
             rewards[i] = float(t.reward)
             dones[i] = bool(t.done)
-            prior_scales[i] = float(t.baseline_prior_scale)
             if t.action_level_mask is not None:
                 if level_masks is None:
                     level_masks = np.ones(
@@ -1317,7 +1164,6 @@ class LayerwiseRolloutBuffer:
             level_masks,
             rewards,
             dones,
-            prior_scales,
         )
 
 
@@ -1334,13 +1180,9 @@ class LayerwisePPOConfig:
     gae_lambda: float = 0.95
     value_clip_range: float = 0.2
     normalize_returns: bool = True
-    robust_advantage_norm: bool = False
-    adv_outlier_clip: float = 6.0
     use_kl_early_stop: bool = True
     kl_target: float = 0.02
-    adaptive_lr_kl: bool = False
     kl_adaptive_min_ratio: float = 0.25
-    kl_adaptive_max_ratio: float = 1.25
     nonfinite_lr_backoff: float = 0.5
     per_slot_entropy_recovery: bool = False
     per_slot_entropy_floor_frac: float = 0.22
@@ -1421,53 +1263,6 @@ def _active_slot_entropy_objective(
         )
         values = values / max_entropy
     return (values * active).sum() / torch.clamp(active.sum(), min=1.0)
-
-
-def _robust_normalize_advantages(
-        advantages: torch.Tensor,
-        *,
-        outlier_clip: float,
-        ) -> torch.Tensor:
-    if advantages.numel() <= 1:
-        return advantages
-    adv = advantages.float()
-    median = torch.median(adv)
-    mad = torch.median(torch.abs(adv - median))
-    mad_ok = torch.isfinite(mad) & (mad > 1e-8)
-    radius = float(outlier_clip) * 1.4826 * mad
-    clipped_adv = torch.clamp(adv, median - radius, median + radius)
-    adv = torch.where(mad_ok, clipped_adv, adv)
-    std = torch.std(adv, unbiased=False)
-    std_ok = torch.isfinite(std) & (std > 1e-8)
-    normalized_adv = (adv - torch.mean(adv)) / (std + 1e-8)
-    adv = torch.where(std_ok, normalized_adv, adv)
-    return adv
-
-
-def _apply_adaptive_kl_lr(
-        policy: BLBStage2LayerwisePolicy,
-        optimizer: torch.optim.Optimizer,
-        cfg: LayerwisePPOConfig,
-        ) -> Tuple[float, float]:
-    if not bool(getattr(cfg, "adaptive_lr_kl", True)):
-        policy._ppo_lr_scale = 1.0
-    else:
-        last_kl = float(getattr(policy, "_ppo_last_avg_kl", -1.0))
-        target = max(1e-8, float(getattr(cfg, "kl_target", 0.02)))
-        scale = float(getattr(policy, "_ppo_lr_scale", 1.0))
-        if last_kl > 1.5 * target:
-            scale *= 0.5
-        elif 0.0 <= last_kl < 0.5 * target:
-            scale *= 1.2
-        policy._ppo_lr_scale = float(np.clip(
-            scale,
-            float(getattr(cfg, "kl_adaptive_min_ratio", 0.25)),
-            float(getattr(cfg, "kl_adaptive_max_ratio", 2.5)),
-        ))
-    lr = float(cfg.lr) * float(policy._ppo_lr_scale)
-    for group in optimizer.param_groups:
-        group["lr"] = lr
-    return lr, float(policy._ppo_lr_scale)
 
 
 def _value_fit_diagnostics(
@@ -1644,7 +1439,6 @@ def layerwise_ppo_update(
         old_values,
         returns,
         advantages,
-        prior_scales,
     ) = buffer.to_tensors(
         device, gamma=cfg.gamma, lam=cfg.gae_lambda,
         advantage_normalize=False,
@@ -1671,7 +1465,6 @@ def layerwise_ppo_update(
         raw_factorized_actor_advantages,
         slot_masks,
     )
-    robust_advantage_norm = bool(getattr(cfg, "robust_advantage_norm", True))
     if factorized_actor_advantages is not None:
         centered_factorized = factorized_actor_advantages.clone()
         for slot_idx in range(centered_factorized.shape[1]):
@@ -1682,12 +1475,7 @@ def layerwise_ppo_update(
                     slot_values - slot_values.mean()
                 )
         active_advantages = centered_factorized[slot_masks]
-        if robust_advantage_norm:
-            active_advantages = _robust_normalize_advantages(
-                active_advantages,
-                outlier_clip=float(getattr(cfg, "adv_outlier_clip", 6.0)),
-            )
-        elif active_advantages.numel() > 1:
+        if active_advantages.numel() > 1:
             std = torch.std(active_advantages, unbiased=False)
             std_ok = torch.isfinite(std) & (std > 1e-8)
             normalized = (
@@ -1697,11 +1485,6 @@ def layerwise_ppo_update(
         normalized_factorized = torch.zeros_like(factorized_actor_advantages)
         normalized_factorized[slot_masks] = active_advantages
         factorized_actor_advantages = normalized_factorized
-    elif robust_advantage_norm:
-        advantages = _robust_normalize_advantages(
-            advantages,
-            outlier_clip=float(getattr(cfg, "adv_outlier_clip", 6.0)),
-        )
     elif advantages.numel() > 1:
         std = torch.std(advantages, unbiased=False)
         std_ok = torch.isfinite(std) & (std > 1e-8)
@@ -1720,7 +1503,11 @@ def layerwise_ppo_update(
             )
 
     n = states.shape[0]
-    current_lr, lr_scale = _apply_adaptive_kl_lr(policy, optimizer, cfg)
+    policy._ppo_lr_scale = 1.0
+    lr_scale = 1.0
+    current_lr = float(cfg.lr)
+    for group in optimizer.param_groups:
+        group["lr"] = current_lr
 
     metrics_sum_t = {
         "policy_loss": torch.zeros((), device=device),
@@ -1775,7 +1562,6 @@ def layerwise_ppo_update(
                 mb_level_masks = (
                     None if level_masks is None else level_masks.index_select(0, mb)
                 )
-                mb_prior_scales = prior_scales.index_select(0, mb)
                 if factorized_actor_clip:
                     eval_out = policy.evaluate_action(
                         mb_states,
@@ -1783,7 +1569,6 @@ def layerwise_ppo_update(
                         mb_slot_masks,
                         mb_levels,
                         action_level_mask=mb_level_masks,
-                        baseline_prior_scale=mb_prior_scales,
                         return_per_slot_entropy=True,
                         return_per_slot_log_prob=True,
                     )
@@ -1801,7 +1586,6 @@ def layerwise_ppo_update(
                         mb_slot_masks,
                         mb_levels,
                         action_level_mask=mb_level_masks,
-                        baseline_prior_scale=mb_prior_scales,
                         return_per_slot_entropy=True,
                     )
                     new_log_probs, entropy, value, entropy_per_slot = eval_out
@@ -2023,7 +1807,6 @@ def layerwise_ppo_update(
                 action_level_mask=(
                     None if level_masks is None else level_masks[start:end]
                 ),
-                baseline_prior_scale=prior_scales[start:end],
             )
             post_values.append(eval_out[2].detach())
     policy.train(was_training)

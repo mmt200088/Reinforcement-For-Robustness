@@ -105,8 +105,8 @@ class BLBStage2EnvConfig:
     num_trials_per_step: int = 3
 
 
-    borderline_retest_enabled: bool = True
-    borderline_retest_trials_multiplier: int = 2
+    borderline_retest_enabled: bool = False
+    borderline_retest_trials_multiplier: int = 1
     probe_batch_count: int = 4
     deterministic_eval: bool = False
     rotation_name_map: Optional[Mapping[Tuple[int, str], Mapping[str, str]]] = None
@@ -181,7 +181,7 @@ class BLBStage2Env:
         self.probe_runner = probe_runner
         self._last_probe_diagnostics: Dict[str, Any] = {}
         self._installed_config_fingerprint: Optional[str] = None
-        self.pareto_cost_archive = None
+        self._skip_terminal_reward: bool = False
 
 
         self._probe_eval_counter: int = 0
@@ -603,48 +603,51 @@ class BLBStage2Env:
             info: Dict[str, Any],
             external_resource_objective: Optional[Mapping[str, Any]] = None,
             ) -> RewardBreakdown:
+        if bool(getattr(self, "_skip_terminal_reward", False)):
+            return RewardBreakdown(
+                reward=0.0,
+                priority=1,
+                invalid=bool(any_invalid),
+                constraint_policy="baseline_calibration",
+            )
         assessment = None
-        if (
-                str(getattr(self.reward_weights, "reward_design", "")).strip().lower()
-                == "robust_constrained"
-        ):
-            if not any_invalid:
-                reference = getattr(self, "statistical_reference", None)
-                if reference is None:
-                    raise RuntimeError(
-                        "robust_constrained terminal reward requires statistical_reference"
-                    )
-                trials = TrialSeries(
-                    loss=metrics.loss_trials,
-                    metric1=metrics.metric1_trials,
-                    metric2=metrics.metric2_trials,
-                    seeds=metrics.trial_seeds,
+        if not any_invalid:
+            reference = getattr(self, "statistical_reference", None)
+            if reference is None:
+                raise RuntimeError(
+                    "robust_constrained terminal reward requires statistical_reference"
                 )
-                seed_material = (
-                    f"{action_vec_hash}:{int(reference.bootstrap_seed)}"
-                ).encode("utf-8")
-                bootstrap_seed = int.from_bytes(
-                    hashlib.sha256(seed_material).digest()[:8], "big",
-                ) & 0x7FFFFFFFFFFFFFFF
-                assessment = assess_candidate(
-                    trials,
-                    reference,
-                    gate_probability=float(getattr(
-                        self, "statistical_gate_probability", 0.50,
-                    )),
-                    bootstrap_seed=bootstrap_seed,
-                )
-                info["statistical_assessment_provenance"] = "exact_trials"
-                info["statistical_assessment"] = {
-                    **asdict(assessment),
-                    "bootstrap_seed": int(bootstrap_seed),
-                }
-                info["statistical_trials"] = {
-                    "loss": [float(value) for value in trials.loss],
-                    "metric1": [float(value) for value in trials.metric1],
-                    "metric2": [float(value) for value in trials.metric2],
-                    "seeds": [int(value) for value in trials.seeds],
-                }
+            trials = TrialSeries(
+                loss=metrics.loss_trials,
+                metric1=metrics.metric1_trials,
+                metric2=metrics.metric2_trials,
+                seeds=metrics.trial_seeds,
+            )
+            seed_material = (
+                f"{action_vec_hash}:{int(reference.bootstrap_seed)}"
+            ).encode("utf-8")
+            bootstrap_seed = int.from_bytes(
+                hashlib.sha256(seed_material).digest()[:8], "big",
+            ) & 0x7FFFFFFFFFFFFFFF
+            assessment = assess_candidate(
+                trials,
+                reference,
+                gate_probability=float(getattr(
+                    self, "statistical_gate_probability", 0.50,
+                )),
+                bootstrap_seed=bootstrap_seed,
+            )
+            info["statistical_assessment_provenance"] = "exact_trials"
+            info["statistical_assessment"] = {
+                **asdict(assessment),
+                "bootstrap_seed": int(bootstrap_seed),
+            }
+            info["statistical_trials"] = {
+                "loss": [float(value) for value in trials.loss],
+                "metric1": [float(value) for value in trials.metric1],
+                "metric2": [float(value) for value in trials.metric2],
+                "seeds": [int(value) for value in trials.seeds],
+            }
 
         return compute_reward(
             metrics, opt_signals,
@@ -655,7 +658,6 @@ class BLBStage2Env:
             acc_threshold_m2=self.acc_threshold_m2,
             stab_threshold=self.stab_threshold,
             any_invalid=any_invalid,
-            pareto_archive=self.pareto_cost_archive,
             action_hash=action_vec_hash,
             external_cost_score=external_cost_score,
             external_cost_rank=external_cost_rank,
@@ -1203,7 +1205,6 @@ class BLBStage2Env:
         try:
             metrics = self._eval_on_probe(self.env_cfg.num_trials_per_step)
             info["forward_ran"] = True
-            metrics = self._maybe_borderline_retest(metrics, info)
             if self._last_probe_diagnostics:
                 diag = dict(self._last_probe_diagnostics)
                 diag.update(timing)
@@ -1296,83 +1297,6 @@ class BLBStage2Env:
             ) & 0x7FFFFFFFFFFFFFFF
         )
 
-
-    def _acc_worst_deficit_norm(self, metrics: EpisodeMetrics) -> float:
-        """Worst per-channel accuracy deficit normalized by |baseline - thr|.
-
-        0.0 when both gates pass (or thresholds aren't calibrated yet, e.g.
-        during the noisy baseline preflight). Mirrors the ADR-012 near-miss
-        coordinate in reward.compute_reward.
-        """
-        worst = 0.0
-        floor = float(getattr(self.reward_weights, "margin_denom_floor", 1e-6) or 1e-6)
-        for m, thr, base in (
-                (float(metrics.metric1_mean),
-                 self.acc_threshold,
-                 float(getattr(self.reward_weights, "baseline_metric1", 0.0) or 0.0)),
-                (float(metrics.metric2_mean),
-                 self.acc_threshold_m2,
-                 float(getattr(self.reward_weights, "baseline_metric2", 0.0) or 0.0)),
-        ):
-            if thr is None:
-                continue
-            thr_f = float(thr)
-            if not (math.isfinite(thr_f) and math.isfinite(m) and abs(base) > floor):
-                continue
-            denom = max(abs(base - thr_f), floor)
-            d = (thr_f - m) / denom
-            if d > 0.0:
-                worst = max(worst, d)
-        return float(worst)
-
-    def _maybe_borderline_retest(
-            self,
-            metrics: EpisodeMetrics,
-            info: Dict[str, Any],
-            ) -> EpisodeMetrics:
-        """ADR-012: re-measure borderline metric fails with fresh trials.
-
-        With a 256-sample probe, m1 is quantized (~0.004/sample, std ~0.0018):
-        a config whose TRUE accuracy is within tolerance still lands below the
-        threshold a few % of the time, eating the P1 hammer. One fresh
-        re-measurement at 2x trials drops that false-fail rate quadratically
-        while true violators keep failing. The retest verdict REPLACES the
-        first measurement. Deterministic: the retest probe seed is a salt of
-        the episode-keyed probe_noise_seed, so it is identical for any GPU
-        count (1==N preserved). No-op when the deficit is zero, beyond the
-        near-miss band, on the direct random-probe path, or when disabled.
-        """
-        if not bool(getattr(self.env_cfg, "borderline_retest_enabled", False)):
-            return metrics
-        if self.probe_noise_seed is None or self.probe_runner is not None:
-            return metrics
-        band = float(getattr(self.reward_weights, "near_miss_band", 0.0) or 0.0)
-        if band <= 0.0:
-            return metrics
-        deficit = self._acc_worst_deficit_norm(metrics)
-        if deficit <= 0.0 or deficit > band:
-            return metrics
-        mult = max(1, int(getattr(self.env_cfg, "borderline_retest_trials_multiplier", 2)))
-        retest_k = mult * max(1, int(self.env_cfg.num_trials_per_step))
-        first_seed = int(self.probe_noise_seed)
-
-        self.probe_noise_seed = int(
-            (first_seed ^ 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF
-        )
-        try:
-            retest_metrics = self._eval_on_probe(retest_k)
-        finally:
-            self.probe_noise_seed = first_seed
-        info["borderline_retest"] = {
-            "first_metric1_mean": float(metrics.metric1_mean),
-            "first_metric2_mean": float(metrics.metric2_mean),
-            "first_deficit_norm": float(deficit),
-            "retest_trials": int(retest_k),
-            "retest_metric1_mean": float(retest_metrics.metric1_mean),
-            "retest_metric2_mean": float(retest_metrics.metric2_mean),
-            "retest_deficit_norm": float(self._acc_worst_deficit_norm(retest_metrics)),
-        }
-        return retest_metrics
 
     def _eval_on_probe(self, k_trials: int) -> EpisodeMetrics:
         """Run deterministic repeated trials on the fixed probe subset."""
