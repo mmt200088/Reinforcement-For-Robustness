@@ -71,21 +71,20 @@ class EpisodeRollout:
     prev_g_actions: List[int]
     actions_g: List[int]
     logprobs: List[float]
+    old_logits: List[np.ndarray]
     rewards: List[float]
     values: List[float]
     dones: List[float]
-    gelu_masks: List[np.ndarray]
 
     episode_reward: float
     episode_loss: float
     episode_metric1: float
     episode_metric2: float
     episode_cost: float
+    feasible: bool
     gelu_config: List[int]
     softmax_config: List[int]
     final_config_metrics: Optional[Dict[str, float]] = None
-
-    step_infos: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_buffer_dict(self) -> Dict[str, Any]:
         """Return a dict shaped like ``RecurrentRolloutBuffer._current``."""
@@ -95,10 +94,10 @@ class EpisodeRollout:
             "prev_g_actions": list(self.prev_g_actions),
             "actions_g": list(self.actions_g),
             "logprobs": list(self.logprobs),
+            "old_logits": list(self.old_logits),
             "rewards": list(self.rewards),
             "values": list(self.values),
             "dones": list(self.dones),
-            "gelu_masks": list(self.gelu_masks),
         }
 
 

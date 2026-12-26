@@ -40,6 +40,9 @@ Stage 1 PPO:
   --ppo-update-interval N
   --stage1-accuracy-tolerance FLOAT
   --stage1-rl-devices auto|DEVICE_LIST
+  --wandb-project NAME
+  --wandb-run-name NAME
+  --wandb-mode online|offline|disabled
 
 Stage 2 layerwise PPO:
   --stage2-search-episodes N
@@ -216,6 +219,9 @@ STAGE1_LR="2e-5"
 PPO_UPDATE_INTERVAL="120"
 STAGE1_ACCURACY_TOLERANCE="0.001"
 STAGE1_RL_DEVICES=""
+WANDB_PROJECT_ARG=""
+WANDB_RUN_NAME_ARG=""
+WANDB_MODE_ARG=""
 
 STAGE2_EPISODES="150000"
 STAGE2_LR="5e-5"
@@ -284,6 +290,9 @@ while [ "$#" -gt 0 ]; do
     --ppo-update-interval) require_value "$@"; PPO_UPDATE_INTERVAL="$2"; shift 2 ;;
     --stage1-accuracy-tolerance) require_value "$@"; STAGE1_ACCURACY_TOLERANCE="$2"; shift 2 ;;
     --stage1-rl-devices) require_value "$@"; STAGE1_RL_DEVICES="$2"; shift 2 ;;
+    --wandb-project) require_value "$@"; WANDB_PROJECT_ARG="$2"; shift 2 ;;
+    --wandb-run-name) require_value "$@"; WANDB_RUN_NAME_ARG="$2"; shift 2 ;;
+    --wandb-mode) require_value "$@"; WANDB_MODE_ARG="$2"; shift 2 ;;
     --stage2-search-episodes) require_value "$@"; STAGE2_EPISODES="$2"; shift 2 ;;
     --stage2-search-lr) require_value "$@"; STAGE2_LR="$2"; shift 2 ;;
     --stage2-rollout-size) require_value "$@"; STAGE2_ROLLOUT_SIZE="$2"; shift 2 ;;
@@ -541,6 +550,15 @@ if [ -n "$REWARD_DEVICES" ]; then
 fi
 if [ -n "$STAGE1_RL_DEVICES" ]; then
   CMD+=(--stage1_rl_devices "$STAGE1_RL_DEVICES")
+fi
+if [ -n "$WANDB_PROJECT_ARG" ]; then
+  CMD+=(--wandb_project "$WANDB_PROJECT_ARG")
+fi
+if [ -n "$WANDB_RUN_NAME_ARG" ]; then
+  CMD+=(--wandb_run_name "$WANDB_RUN_NAME_ARG")
+fi
+if [ -n "$WANDB_MODE_ARG" ]; then
+  CMD+=(--wandb_mode "$WANDB_MODE_ARG")
 fi
 LAUNCH_CMD=("${CMD[@]}")
 if [ "$ALGORITHM" = "rl" ] && [ "$ELASTIC_GPU_MODE" = "auto" ]; then

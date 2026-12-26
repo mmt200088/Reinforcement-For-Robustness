@@ -8,8 +8,10 @@ import torch.nn as nn
 from torch.distributions import Categorical
 from rfr.search.rl.stage1 import config as stage1_config
 
+
 class RunningMeanStd:
     """Track return moments with Welford's online update."""
+
     def __init__(self, epsilon=1e-4):
         self.mean = 0.0
         self.var = 1.0
@@ -26,27 +28,22 @@ class RunningMeanStd:
             self._update_from_moments(batch_mean, batch_var, batch_count)
             return
         x = np.asarray(x).flatten()
-
         batch_mean = np.mean(x)
         batch_var = np.var(x)
         batch_count = len(x)
-
         self._update_from_moments(batch_mean, batch_var, batch_count)
 
     def _update_from_moments(self, batch_mean, batch_var, batch_count):
-        """Welford's parallel algorithm for combining statistics"""
+        """Welford's parallel algorithm for combining statistics."""
         delta = batch_mean - self.mean
         total_count = self.count + batch_count
 
-
         self.mean = self.mean + delta * batch_count / total_count
-
 
         m_a = self.var * self.count
         m_b = batch_var * batch_count
         M2 = m_a + m_b + delta ** 2 * self.count * batch_count / total_count
         self.var = M2 / total_count
-
         self.count = total_count
 
     @property
@@ -55,8 +52,6 @@ class RunningMeanStd:
 
     def normalize(self, x):
         """Normalize values with the running mean and variance."""
-        if isinstance(x, torch.Tensor):
-            return (x - self.mean) / (self.std + 1e-8)
         return (x - self.mean) / (self.std + 1e-8)
 
     def denormalize(self, x):
@@ -66,6 +61,7 @@ class RunningMeanStd:
 
 class GRUGate(nn.Module):
     """Gate a GTrXL residual branch with a trainable carry bias."""
+
     def __init__(self, d_model):
         super().__init__()
         self.Wr = nn.Linear(d_model, d_model, bias=False)
@@ -85,7 +81,8 @@ class GRUGate(nn.Module):
 
 class GTrXLBlock(nn.Module):
     """Pre-norm causal attention and feed-forward layers with GRU gates."""
-    def __init__(self, d_model, n_heads, d_ff, dropout=0.1):
+
+    def __init__(self, d_model, n_heads, d_ff, dropout=0.0):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
         self.attn = nn.MultiheadAttention(
@@ -99,7 +96,7 @@ class GTrXLBlock(nn.Module):
             nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(d_ff, d_model),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
         self.gate2 = GRUGate(d_model)
 
@@ -108,7 +105,7 @@ class GTrXLBlock(nn.Module):
         attn_out, _ = self.attn(
             norm_x, norm_x, norm_x,
             attn_mask=attn_mask,
-            key_padding_mask=key_padding_mask
+            key_padding_mask=key_padding_mask,
         )
         x = self.gate1(x, attn_out)
 
@@ -119,50 +116,64 @@ class GTrXLBlock(nn.Module):
 
 
 class GTrXLStrategyNetwork(nn.Module):
-    """Shared causal GTrXL actor-critic used by the Stage-1 policy."""
-    def __init__(self, num_layers=12, d_model=stage1_config.GTRXL_D_MODEL,
-                 n_heads=stage1_config.GTRXL_N_HEADS, n_gtrxl_layers=stage1_config.GTRXL_N_LAYERS,
-                 d_ff=stage1_config.GTRXL_D_FF, dropout=stage1_config.GTRXL_DROPOUT):
-        super(GTrXLStrategyNetwork, self).__init__()
-        self.num_layers = num_layers
-        self.d_model = d_model
+    """Shared causal GTrXL actor-critic for 3-action Stage-1 GELU search."""
 
+    def __init__(
+        self,
+        num_layers=12,
+        d_model=stage1_config.GTRXL_D_MODEL,
+        n_heads=stage1_config.GTRXL_N_HEADS,
+        n_gtrxl_layers=stage1_config.GTRXL_N_LAYERS,
+        d_ff=stage1_config.GTRXL_D_FF,
+        dropout=stage1_config.GTRXL_DROPOUT,
+    ):
+        super().__init__()
+        self.num_layers = int(num_layers)
+        self.d_model = int(d_model)
+        self.num_actions = int(stage1_config.NUM_GELU_ACTIONS)
 
-        self.embed_layer_idx = nn.Embedding(num_layers, stage1_config.POLICY_POSITION_DIM)
-        self.embed_prev_g = nn.Embedding(stage1_config.SOS_TOKEN_GELU + 1, stage1_config.POLICY_ACTION_DIM)
-
-
-        self.fc_continuous = nn.Sequential(
-            nn.Linear(stage1_config.POLICY_CONTINUOUS_DIM, stage1_config.POLICY_PROJECTION_DIM),
-            nn.LayerNorm(stage1_config.POLICY_PROJECTION_DIM),
-            nn.SiLU()
+        self.embed_layer_idx = nn.Embedding(
+            self.num_layers, stage1_config.POLICY_POSITION_DIM
         )
-
+        self.embed_prev_g = nn.Embedding(
+            stage1_config.SOS_TOKEN_GELU + 1, stage1_config.POLICY_ACTION_DIM
+        )
+        self.fc_continuous = nn.Sequential(
+            nn.Linear(
+                stage1_config.POLICY_CONTINUOUS_DIM,
+                stage1_config.POLICY_PROJECTION_DIM,
+            ),
+            nn.LayerNorm(stage1_config.POLICY_PROJECTION_DIM),
+            nn.SiLU(),
+        )
 
         token_input_dim = (
-            stage1_config.POLICY_POSITION_DIM + stage1_config.POLICY_ACTION_DIM + stage1_config.POLICY_PROJECTION_DIM
+            stage1_config.POLICY_POSITION_DIM
+            + stage1_config.POLICY_ACTION_DIM
+            + stage1_config.POLICY_PROJECTION_DIM
         )
-        self.input_proj = nn.Identity() if token_input_dim == d_model else nn.Linear(token_input_dim, d_model)
-
+        self.input_proj = (
+            nn.Identity()
+            if token_input_dim == self.d_model
+            else nn.Linear(token_input_dim, self.d_model)
+        )
 
         self.gtrxl_blocks = nn.ModuleList([
-            GTrXLBlock(d_model, n_heads, d_ff, dropout)
+            GTrXLBlock(self.d_model, n_heads, d_ff, dropout)
             for _ in range(n_gtrxl_layers)
         ])
-        self.ln_final = nn.LayerNorm(d_model)
-
+        self.ln_final = nn.LayerNorm(self.d_model)
 
         self.actor_head = nn.Sequential(
-            nn.Linear(d_model, 64),
-            nn.Tanh()
+            nn.Linear(self.d_model, 64),
+            nn.Tanh(),
         )
-        self.head_g = nn.Linear(64, 4)
-
+        self.head_g = nn.Linear(64, self.num_actions)
 
         self.critic_head = nn.Sequential(
-            nn.Linear(d_model, 64),
+            nn.Linear(self.d_model, 64),
             nn.Tanh(),
-            nn.Linear(64, 1)
+            nn.Linear(64, 1),
         )
 
         self._initialize_weights()
@@ -196,8 +207,14 @@ class GTrXLStrategyNetwork(nn.Module):
 
     def _get_causal_mask(self, seq_len, device):
         """Return a cached upper-triangular causal mask."""
-        if seq_len not in self._causal_mask_cache or self._causal_mask_cache[seq_len].device != device:
-            mask = torch.triu(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool), diagonal=1)
+        if (
+            seq_len not in self._causal_mask_cache
+            or self._causal_mask_cache[seq_len].device != device
+        ):
+            mask = torch.triu(
+                torch.ones(seq_len, seq_len, device=device, dtype=torch.bool),
+                diagonal=1,
+            )
             self._causal_mask_cache[seq_len] = mask
         return self._causal_mask_cache[seq_len]
 
@@ -205,12 +222,16 @@ class GTrXLStrategyNetwork(nn.Module):
         emb_l = self.embed_layer_idx(layer_indices)
         emb_pg = self.embed_prev_g(prev_g_actions)
         feat_c = self.fc_continuous(cont_features)
-
         token_input = torch.cat([emb_l, emb_pg, feat_c], dim=-1)
         return self.input_proj(token_input)
 
-    def forward(self, cont_features, layer_indices, prev_g_actions,
-                gelu_mask=None, key_padding_mask=None):
+    def forward(
+        self,
+        cont_features,
+        layer_indices,
+        prev_g_actions,
+        key_padding_mask=None,
+    ):
         tokens = self._build_tokens(cont_features, layer_indices, prev_g_actions)
         seq_len = tokens.size(1)
         causal_mask = self._get_causal_mask(seq_len, tokens.device)
@@ -222,47 +243,57 @@ class GTrXLStrategyNetwork(nn.Module):
 
         actor_feat = self.actor_head(x)
         logits_g = self.head_g(actor_feat)
-
-        if gelu_mask is not None:
-            logits_g = logits_g.masked_fill(~gelu_mask, float('-inf'))
-
         values = self.critic_head(x).squeeze(-1)
-
         return logits_g, values
 
-    def get_action_and_logprob(self, cont_features, layer_indices, prev_g_actions,
-                                return_probs=False, gelu_mask=None, key_padding_mask=None):
+    def get_action_and_logprob(
+        self,
+        cont_features,
+        layer_indices,
+        prev_g_actions,
+        return_logits=False,
+        generator=None,
+        key_padding_mask=None,
+    ):
         logits_g, values = self.forward(
-            cont_features, layer_indices, prev_g_actions,
-            gelu_mask=gelu_mask, key_padding_mask=key_padding_mask
+            cont_features,
+            layer_indices,
+            prev_g_actions,
+            key_padding_mask=key_padding_mask,
         )
 
-        lg = logits_g[:, -1, :]
-        val = values[:, -1]
-
-        lg = lg.squeeze(0)
-        val = val.squeeze(0)
+        lg = logits_g[:, -1, :].squeeze(0)
+        val = values[:, -1].squeeze(0)
 
         dist_g = Categorical(logits=lg)
-        action_g = dist_g.sample()
+        if generator is not None:
+            action_g = torch.multinomial(
+                dist_g.probs, num_samples=1, generator=generator
+            ).squeeze(-1)
+        else:
+            action_g = dist_g.sample()
         logprob = dist_g.log_prob(action_g)
 
-        if return_probs:
-            g_probs = torch.softmax(lg, dim=-1)
-            return action_g, logprob, val, g_probs
-
+        if return_logits:
+            return action_g, logprob, val, lg
         return action_g, logprob, val
 
-    def evaluate_actions(self, cont_features, layer_indices, prev_g_actions,
-                         actions_g, gelu_mask=None):
+    def evaluate_actions(
+        self,
+        cont_features,
+        layer_indices,
+        prev_g_actions,
+        actions_g,
+        return_logits=False,
+    ):
         logits_g, values = self.forward(
-            cont_features, layer_indices, prev_g_actions,
-            gelu_mask=gelu_mask
+            cont_features,
+            layer_indices,
+            prev_g_actions,
         )
-
         dist_g = Categorical(logits=logits_g)
-
         logprobs = dist_g.log_prob(actions_g)
         entropy = dist_g.entropy()
-
+        if return_logits:
+            return logprobs, entropy, values, logits_g
         return logprobs, entropy, values

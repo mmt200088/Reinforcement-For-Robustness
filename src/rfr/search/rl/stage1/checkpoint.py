@@ -12,6 +12,7 @@ from rfr.preparation.data.protocol import PROTOCOL_SCHEMA, validate_dataset_prot
 
 
 STAGE1_CHECKPOINT_FILENAME = "stage1_rl_checkpoint.pt"
+STAGE1_CHECKPOINT_VERSION = 3
 
 
 def _serialize_numpy(obj):
@@ -44,87 +45,12 @@ def _atomic_torch_save(obj, path):
         torch.save(obj, tmp_path)
         os.replace(tmp_path, path)
     except BaseException:
-
         if os.path.isfile(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
         raise
-
-
-_STAGE1_DETAIL_PREFIX = "ppo_step_info_"
-_STAGE1_DETAIL_SUFFIX = ".txt"
-
-
-def _is_stage1_detail_filename(name):
-    return (
-        name.startswith(_STAGE1_DETAIL_PREFIX)
-        and name.endswith(_STAGE1_DETAIL_SUFFIX)
-    )
-
-
-def stage1_detail_file_sizes(details_dir):
-    """Return append boundaries for Stage-1 detail chunks."""
-    directory = os.fspath(details_dir)
-    if not os.path.isdir(directory):
-        return {}
-    sizes = {}
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if (
-                _is_stage1_detail_filename(entry.name)
-                and entry.is_file(follow_symlinks=False)
-            ):
-                sizes[entry.name] = int(entry.stat(follow_symlinks=False).st_size)
-    return dict(sorted(sizes.items()))
-
-
-def recover_stage1_detail_files(details_dir, committed_sizes):
-    """Roll Stage-1 detail chunks back to one checkpoint transaction."""
-    if committed_sizes is None:
-        return
-    directory = os.fspath(details_dir)
-    os.makedirs(directory, exist_ok=True)
-    normalized = {}
-    for raw_name, raw_size in dict(committed_sizes).items():
-        name = str(raw_name)
-        if os.path.basename(name) != name or not _is_stage1_detail_filename(name):
-            raise ValueError(f"invalid Stage-1 detail checkpoint name: {name!r}")
-        size = int(raw_size)
-        if size < 0:
-            raise ValueError(
-                f"invalid Stage-1 detail checkpoint size for {name!r}: {size}"
-            )
-        normalized[name] = size
-
-    with os.scandir(directory) as entries:
-        existing = {
-            entry.name
-            for entry in entries
-            if (
-                _is_stage1_detail_filename(entry.name)
-                and entry.is_file(follow_symlinks=False)
-            )
-        }
-    for name in existing - normalized.keys():
-        os.remove(os.path.join(directory, name))
-
-    for name, committed_size in normalized.items():
-        path = os.path.join(directory, name)
-        if not os.path.isfile(path):
-            raise RuntimeError(
-                f"Stage-1 detail file missing at checkpoint recovery: {path}"
-            )
-        current_size = os.path.getsize(path)
-        if current_size < committed_size:
-            raise RuntimeError(
-                f"Stage-1 detail file is shorter than checkpoint boundary: "
-                f"{path} ({current_size} < {committed_size})"
-            )
-        if current_size > committed_size:
-            with open(path, "r+b") as handle:
-                handle.truncate(committed_size)
 
 
 STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION = 1
@@ -162,9 +88,7 @@ def resolve_stage1_cuda_rng_role_registry(
             "a fresh run is required"
         )
 
-    version = int(
-        checkpoint.get("cuda_rng_role_registry_version", 0) or 0
-    )
+    version = int(checkpoint.get("cuda_rng_role_registry_version", 0) or 0)
     if version != STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION:
         raise RuntimeError(
             "unsupported Stage-1 checkpoint CUDA RNG role registry "
@@ -217,10 +141,9 @@ def save_stage1_rl_checkpoint(
     dataset_protocol_hash=None,
     structured_run_id=None,
     structured_jsonl_sizes=None,
-    detail_file_sizes=None,
     cuda_rng_role_registry=None,
 ):
-    """Save a complete Stage 1 RL training checkpoint."""
+    """Save a complete Stage-1 RL training checkpoint."""
     if not str(dataset_protocol_hash or ""):
         raise ValueError("Stage-1 checkpoint requires dataset_protocol_hash")
     active_cuda_rng_states = (
@@ -233,7 +156,7 @@ def save_stage1_rl_checkpoint(
         active_cuda_rng_states,
     )
     checkpoint = {
-        "version": 2,
+        "version": STAGE1_CHECKPOINT_VERSION,
         "dataset_protocol_schema": PROTOCOL_SCHEMA,
         "completed_episodes": episode + 1,
         "gtrxl_net_state_dict": gtrxl_net.state_dict(),
@@ -269,18 +192,9 @@ def save_stage1_rl_checkpoint(
             }
             if structured_jsonl_sizes is not None else None
         ),
-        "detail_file_sizes": (
-            {
-                str(name): int(size)
-                for name, size in dict(detail_file_sizes).items()
-            }
-            if detail_file_sizes is not None else None
-        ),
         "torch_rng_state": torch.get_rng_state(),
         "cuda_rng_state_all": active_cuda_rng_states or None,
-        "cuda_rng_role_registry_version": (
-            STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION
-        ),
+        "cuda_rng_role_registry_version": STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION,
         "cuda_rng_state_by_role": cuda_rng_role_registry,
         "cuda_rng_active_role_count": len(active_cuda_rng_states),
         "numpy_rng_state": np.random.get_state(),
@@ -298,8 +212,15 @@ def load_stage1_rl_checkpoint(
     *,
     expected_dataset_protocol_hash,
 ):
-    """Load a Stage 1 RL checkpoint and return the restored state."""
+    """Load a Stage-1 RL checkpoint and return the restored state."""
     checkpoint = torch.load(path, map_location=device, weights_only=False)
+    ckpt_version = int(checkpoint.get("version", 0) or 0)
+    if ckpt_version != STAGE1_CHECKPOINT_VERSION:
+        raise RuntimeError(
+            f"Stage-1 checkpoint version {ckpt_version} is incompatible with "
+            f"current version {STAGE1_CHECKPOINT_VERSION} (clean 3-action GTrXL + AdamW); "
+            "please start with --fresh."
+        )
     validate_dataset_protocol_binding(
         checkpoint,
         expected_hash=expected_dataset_protocol_hash,
@@ -324,15 +245,11 @@ def load_stage1_rl_checkpoint(
     registry, active_states = resolve_stage1_cuda_rng_role_registry(
         checkpoint,
         active_role_count=active_count,
-        new_role_state_factory=lambda role_index: initial_active_states[
-            role_index
-        ],
+        new_role_state_factory=lambda role_index: initial_active_states[role_index],
     )
     for role_index, state in enumerate(active_states):
         torch.cuda.set_rng_state(state.cpu(), device=role_index)
-    checkpoint["cuda_rng_role_registry_version"] = (
-        STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION
-    )
+    checkpoint["cuda_rng_role_registry_version"] = STAGE1_CUDA_RNG_ROLE_REGISTRY_VERSION
     checkpoint["cuda_rng_state_by_role"] = registry
     checkpoint["cuda_rng_active_role_count"] = active_count
     if checkpoint.get("numpy_rng_state") is not None:

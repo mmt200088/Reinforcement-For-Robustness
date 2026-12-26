@@ -531,6 +531,9 @@ def run(
         comparator_ga_stage1_generations: int = 200,
         comparator_ga_stage2_generations: int = 200,
         comparator_stage1_only: bool = False,
+        wandb_project: str = "",
+        wandb_run_name: str = "",
+        wandb_mode: str = "",
 ):
     data_path = validate_dataset(data_path)
     model_family = resolve_model_family(base_model)
@@ -640,7 +643,7 @@ def run(
     stage1_config.set_ppo_update_interval(ppo_update_interval)
     print(
         f"[PPO] ppo_update_interval={stage1_config.PPO_UPDATE_INTERVAL} "
-        f"(batch={stage1_config.PPO_BATCH_SIZE} steps, details chunk={stage1_config.STEP_INFO_CHUNK_SIZE} episodes)"
+        f"(batch={stage1_config.PPO_BATCH_SIZE} steps)"
     )
 
     print(
@@ -852,6 +855,9 @@ def run(
         comparator_ga_stage1_generations=comparator_ga_stage1_generations,
         comparator_ga_stage2_generations=comparator_ga_stage2_generations,
         comparator_stage1_only=comparator_stage1_only,
+        wandb_project=wandb_project,
+        wandb_run_name=wandb_run_name,
+        wandb_mode=wandb_mode,
     )
 
     trainer = transformers.Trainer(

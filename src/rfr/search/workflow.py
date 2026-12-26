@@ -181,6 +181,9 @@ class SearchWorkflow(TrainerCallback):
                   comparator_ga_stage1_generations=200,
                   comparator_ga_stage2_generations=200,
                   comparator_stage1_only=False,
+                  wandb_project="",
+                  wandb_run_name="",
+                  wandb_mode="",
                   glue_data_protocol=None):
         """Construct the shared Stage-1, Stage-2, and final-eval pipeline."""
 
@@ -286,8 +289,8 @@ class SearchWorkflow(TrainerCallback):
         self.total_layers = len(eval('self.model.' + self.layers_attribute))
 
 
-        self.GELU_COST_MAP = {4: 3.0, 2: 2.5, 1: 1.0, 0: -1.0}
-        self.SOFTMAX_COST_MAP = {6: 3.0, 5: 2.5, 4: 2.0, 3: 1.5, 2: 1.0}
+        self.GELU_COST_MAP = dict(stage1_config.GELU_COST)
+        self.SOFTMAX_COST_MAP = dict(stage1_config.SOFTMAX_COST)
 
 
         self.current_gelu_degrees = np.full(self.total_layers, 4, dtype=int)
@@ -391,16 +394,11 @@ class SearchWorkflow(TrainerCallback):
 
         self.current_episode = 0
         self.total_episodes = self.stage1_rl_episode_limit
-        self.current_entropy_coef = stage1_config.PPO_ENTROPY_INITIAL
+        self.current_entropy_coef = stage1_config.PPO_ENTROPY_START
         self.current_lr = self.stage1_ppo_lr_initial
-
-
-        self.reward_history = deque(maxlen=stage1_config.RUNNING_REWARD_HISTORY_SIZE)
-        self.reward_history_sum = 0.0
-        self.reward_history_sumsq = 0.0
-        self.reward_mean = 0.0
-        self.reward_std = 1.0
-
+        self.wandb_project = str(wandb_project or "").strip()
+        self.wandb_run_name = str(wandb_run_name or "").strip()
+        self.wandb_mode = str(wandb_mode or "").strip()
 
         self.return_normalizer = RunningMeanStd()
 
@@ -1120,44 +1118,16 @@ class SearchWorkflow(TrainerCallback):
             return f"损失（Loss）<={limit_loss:.4f}, {names[0]}>={limit_p:.4f}"
         return f"损失（Loss）<={limit_loss:.4f}, {names[0]}>={limit_p:.4f}, {names[1]}>={limit_s:.4f}"
 
-    def _write_step_info(self, step_info, f):
-        """Write one Stage 1 search step to the log."""
-        f.write(f"  全局步数（step_global）: {step_info['step_global']}\n")
-        f.write(f"  回合编号（episode_id）: {step_info['episode_id']}\n")
-        f.write(f"  层索引（layer_index）: {step_info['layer_index']}\n")
-        f.write(f"  状态向量（state_vector）: {step_info['state_vector']}\n")
-        f.write(f"  当前GELU阶数（curr_gelu_degree）: {step_info['curr_gelu_degree']}\n")
-        f.write(f"  当前Softmax阶数（curr_softmax_degree）: {step_info['curr_softmax_degree']}\n")
-        f.write(f"  GELU概率分布（gelu_prob_dist）: {step_info['gelu_prob_dist']}\n")
-
-        f.write(f"  评论家值（critic_value）: {step_info['critic_value']}\n")
-        f.write(f"  累计成本（accumulated_cost）: {step_info['accumulated_cost']}\n")
-        f.write(f"  GELU配置（gelu_config）: {step_info['gelu_config']}\n")
-        f.write(f"  Softmax配置（softmax_config）: {step_info['softmax_config']}\n")
-
-        if 'current_lr' in step_info:
-            f.write(f"  当前学习率（current_lr）: {step_info['current_lr']:.6f}\n")
-        if 'current_entropy_coef' in step_info:
-            f.write(f"  当前熵系数（current_entropy_coef）: {step_info['current_entropy_coef']:.6f}\n")
-
     def update_hyperparameters(self, optimizer, episode):
-        """Update the production entropy schedule and report the optimizer LR."""
-        self.current_episode = episode
-        progress = episode / self.total_episodes
-
-        plateau = 0.25
-        if progress <= plateau:
-            new_entropy = stage1_config.PPO_ENTROPY_START
-        else:
-            tail = (progress - plateau) / max(1.0 - plateau, 1e-8)
-            tail = min(max(tail, 0.0), 1.0)
-            cosine_factor = 0.5 * (1.0 + math.cos(math.pi * tail))
-            new_entropy = stage1_config.PPO_ENTROPY_END + (
-                stage1_config.PPO_ENTROPY_START - stage1_config.PPO_ENTROPY_END
-            ) * cosine_factor
-        new_entropy = max(new_entropy, stage1_config.PPO_ENTROPY_END)
+        """Update the linear entropy decay schedule and report the optimizer LR."""
+        self.current_episode = int(episode)
+        denom = max(1, int(self.total_episodes) - 1)
+        progress = min(max(float(episode) / float(denom), 0.0), 1.0)
+        new_entropy = stage1_config.PPO_ENTROPY_START + (
+            stage1_config.PPO_ENTROPY_END - stage1_config.PPO_ENTROPY_START
+        ) * progress
+        new_entropy = max(float(new_entropy), float(stage1_config.PPO_ENTROPY_END))
         self.current_entropy_coef = new_entropy
-
 
         if hasattr(optimizer, 'param_groups'):
             self.current_lr = optimizer.param_groups[0]['lr']
@@ -1166,34 +1136,11 @@ class SearchWorkflow(TrainerCallback):
             if hasattr(self.current_lr, 'param_groups'):
                 self.current_lr = self.current_lr.param_groups[0]['lr']
 
-
         return self.current_lr, new_entropy
-
-    def _rebuild_reward_statistics_accumulators(self):
-        self.reward_history_sum = float(sum(float(value) for value in self.reward_history))
-        self.reward_history_sumsq = float(sum(float(value) * float(value) for value in self.reward_history))
 
     def get_current_entropy_coef(self):
         """Return the current entropy coefficient."""
         return self.current_entropy_coef
-
-    def update_reward_statistics(self, episode_reward):
-        """Update online reward normalization statistics."""
-        episode_reward = float(episode_reward)
-        if len(self.reward_history) == self.reward_history.maxlen:
-            old_reward = float(self.reward_history[0])
-            self.reward_history_sum -= old_reward
-            self.reward_history_sumsq -= old_reward * old_reward
-        self.reward_history.append(episode_reward)
-        self.reward_history_sum += episode_reward
-        self.reward_history_sumsq += episode_reward * episode_reward
-
-
-        if len(self.reward_history) >= stage1_config.RUNNING_REWARD_MIN_SAMPLES:
-            n = float(len(self.reward_history))
-            self.reward_mean = self.reward_history_sum / n
-            variance = max(self.reward_history_sumsq / n - self.reward_mean * self.reward_mean, 0.0)
-            self.reward_std = math.sqrt(variance) + stage1_config.RUNNING_REWARD_EPSILON
 
     def _detect_layer_attribute(self):
         layers = getattr(getattr(self.model, "bert", None), "encoder", None)
@@ -1486,52 +1433,13 @@ class SearchWorkflow(TrainerCallback):
             np.full(self.total_layers, 6, dtype=int),
         )
 
-    def evaluate_model_repeated(
-            self,
-            gelu_degrees,
-            softmax_degrees,
-            repeats=1,
-            use_train=True,
-            split=None,
-            ):
-        repeats = max(1, int(repeats))
-        split_name = self._resolve_eval_split(use_train=use_train, split=split)
-        trials = []
-        for _ in range(repeats):
-            loss, p, s, t = self.evaluate_model(
-                gelu_degrees,
-                softmax_degrees,
-                use_train=(split_name == "train"),
-                split=split_name,
-            )
-            trials.append(
-                {
-                    "loss": float(loss),
-                    "p": float(p),
-                    "s": float(s),
-                    "time_ms": float(t),
-                }
-            )
-
-        summary = summarize_eval_trials(trials)
-        summary.update({
-            "split_name": split_name,
-            "trials": trials,
-        })
-        return summary
-
     def _reset_runtime_ppo_state(self, stage_label='stage1'):
         self.current_episode = 0
-        self.current_entropy_coef = stage1_config.PPO_ENTROPY_INITIAL
+        self.current_entropy_coef = stage1_config.PPO_ENTROPY_START
         if stage_label == 'stage2':
             self.current_lr = self.stage2_ppo_lr_initial
         else:
             self.current_lr = self.stage1_ppo_lr_initial
-        self.reward_history = deque(maxlen=stage1_config.RUNNING_REWARD_HISTORY_SIZE)
-        self.reward_history_sum = 0.0
-        self.reward_history_sumsq = 0.0
-        self.reward_mean = 0.0
-        self.reward_std = 1.0
         self.return_normalizer = RunningMeanStd()
 
     def _get_stage1_resume_checkpoint_path(self):

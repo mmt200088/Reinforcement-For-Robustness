@@ -191,7 +191,6 @@ FORBIDDEN_RUNTIME_REFERENCES = (
     "use_ist",
     "adapter_name",
     "lora_target_modules",
-    "wandb_project",
     "transformers.models.gpt2",
     "_GPT2_PATHS",
     "_gpt2_qkv",
@@ -345,7 +344,7 @@ def module_structure_errors(paths: Iterable[str]) -> list[str]:
                         if alias.name != "*" and alias.name not in exports[target] and f"{target}.{alias.name}" not in modules:
                             errors.append(f"{module}:{node.lineno}: missing local import {target}.{alias.name}")
                 if target == "rfr.search.rl.stage1.config":
-                    if any(alias.name in {"PPO_UPDATE_INTERVAL", "PPO_BATCH_SIZE", "STEP_INFO_CHUNK_SIZE"} for alias in node.names):
+                    if any(alias.name in {"PPO_UPDATE_INTERVAL", "PPO_BATCH_SIZE"} for alias in node.names):
                         errors.append(f"{module}:{node.lineno}: mutable rollout settings must be read through the config module")
             else:
                 continue

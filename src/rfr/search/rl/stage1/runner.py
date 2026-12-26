@@ -38,13 +38,9 @@ import hashlib
 from rfr.search.rl.stage1 import config as stage1_config
 from rfr.search.rl.stage1 import training as stage1_training
 from rfr.search.rl.stage1.policy import GTrXLStrategyNetwork
-from rfr.search.rl.stage1.rollout import (
-    RecurrentRolloutBuffer,
-    _get_stage1_gelu_mask_templates,
-    _stage1_prob_tensors_to_nested_lists,
-    _stage1_scalar_tensors_to_float_list,
-)
+from rfr.search.rl.stage1.rollout import RecurrentRolloutBuffer
 from rfr.search.rl.stage1.env import TransformerOptEnv
+from rfr.search.rl.stage1.wandb_logger import Stage1WandbLogger
 from rfr.search.common.run_artifacts import update_persistent_metadata_stage
 
 def run_stage1(workflow):
@@ -387,51 +383,9 @@ def run_stage1(workflow):
     ):
         workflow.log("\n--- 阶段2（Phase 2）: PPO强化学习训练（PPO Reinforcement Learning Training） ---")
 
-        step_info_details_dir = os.path.join(os.path.dirname(workflow.step_info_file), "details")
-        os.makedirs(step_info_details_dir, exist_ok=True)
-        step_info_chunk_file = [None]
-        step_info_chunk_idx = [0]
-        step_info_is_resuming = [False]
-
-
-        step_info_chunk_anchor = [0]
         stage1_warning_file = os.path.join(os.path.dirname(workflow.step_info_file), "warning.txt")
         stage1_prev_avg_reward = [None]
         stage1_warnings = []
-
-        def _get_stage1_chunk_filename(episode_1based):
-            anchor = step_info_chunk_anchor[0]
-            rel = episode_1based - anchor - 1
-            chunk_start = anchor + (rel // stage1_config.STEP_INFO_CHUNK_SIZE) * stage1_config.STEP_INFO_CHUNK_SIZE + 1
-            chunk_end = chunk_start + stage1_config.STEP_INFO_CHUNK_SIZE - 1
-            return os.path.join(
-                step_info_details_dir,
-                f"ppo_step_info_{chunk_start}-{chunk_end}.txt",
-            )
-
-        def _open_stage1_chunk(episode_1based):
-            target = _get_stage1_chunk_filename(episode_1based)
-            anchor = step_info_chunk_anchor[0]
-            new_idx = (episode_1based - anchor - 1) // stage1_config.STEP_INFO_CHUNK_SIZE
-            if step_info_chunk_file[0] is not None and step_info_chunk_idx[0] == new_idx:
-                return step_info_chunk_file[0]
-            if step_info_chunk_file[0] is not None:
-                step_info_chunk_file[0].close()
-            chunk_start = anchor + new_idx * stage1_config.STEP_INFO_CHUNK_SIZE + 1
-            chunk_end = chunk_start + stage1_config.STEP_INFO_CHUNK_SIZE - 1
-
-            if step_info_is_resuming[0] and os.path.isfile(target):
-                f = open(target, "a", encoding="utf-8")
-                f.write(f"\n=== [续训 Resume] PPO StepInfo · 回合 {chunk_start}-{chunk_end} ===\n\n")
-                step_info_is_resuming[0] = False
-            else:
-                f = open(target, "w", encoding="utf-8")
-                f.write(f"=== PPO每步信息（StepInfo）回合 {chunk_start}-{chunk_end} ===\n\n")
-                step_info_is_resuming[0] = False
-            step_info_chunk_file[0] = f
-            step_info_chunk_idx[0] = new_idx
-            return f
-
 
         gtrxl_net = GTrXLStrategyNetwork(
             num_layers=workflow.total_layers,
@@ -439,16 +393,18 @@ def run_stage1(workflow):
             n_heads=stage1_config.GTRXL_N_HEADS,
             n_gtrxl_layers=stage1_config.GTRXL_N_LAYERS,
             d_ff=stage1_config.GTRXL_D_FF,
-            dropout=stage1_config.GTRXL_DROPOUT
+            dropout=stage1_config.GTRXL_DROPOUT,
         ).to(workflow.device)
 
-
-        optimizer = optim.Adam(gtrxl_net.parameters(), lr=workflow.stage1_ppo_lr_initial)
+        optimizer = optim.AdamW(
+            gtrxl_net.parameters(),
+            lr=workflow.stage1_ppo_lr_initial,
+            eps=stage1_config.PPO_ADAM_EPS,
+            weight_decay=stage1_config.PPO_WEIGHT_DECAY,
+        )
         gtrxl_ppo_update_count = 0
 
-
         baseline_metrics = (base_loss, base_p, base_s)
-
 
         class RLEvaluatorWrapper:
             def __init__(wrapper_self, evaluator, split_name):
@@ -463,11 +419,6 @@ def run_stage1(workflow):
                 )
 
         online_reward_split = workflow.get_online_reward_split_name()
-        proxy_base_loss, proxy_base_p, proxy_base_s, _ = workflow.stage1_evaluate(
-            base_gelu,
-            base_softmax,
-            split=online_reward_split,
-        )
         workflow.log(
             f"[信息] 使用 {online_reward_split} 进行在线奖励计算 "
             f"（约束保持在 {reward_reference_split} 上）"
@@ -486,12 +437,6 @@ def run_stage1(workflow):
             },
             num_metrics=workflow.get_num_metrics(),
         )
-        env.prev_episode_metrics = {
-            "loss": proxy_base_loss,
-            "metric1": proxy_base_p,
-            "metric2": proxy_base_s,
-            "cost": base_tot_c,
-        }
 
         _stage1_model_type = (
             "bert-large" if int(workflow.total_layers) == 24
@@ -570,16 +515,56 @@ def run_stage1(workflow):
             },
             "action_space": {
                 "gelu_map": stage1_config.GELU_MAP,
-                "gelu_action_mask": stage1_config.STAGE1_GELU_ACTION_MASK.tolist(),
+                "num_gelu_actions": int(stage1_config.NUM_GELU_ACTIONS),
                 "fixed_softmax_degree": int(stage1_config.FIXED_SOFTMAX_DEGREE),
+            },
+            "ppo": {
+                "optimizer": "AdamW",
+                "adam_eps": float(stage1_config.PPO_ADAM_EPS),
+                "weight_decay": float(stage1_config.PPO_WEIGHT_DECAY),
+                "gamma": float(stage1_config.PPO_GAMMA),
+                "gae_lambda": float(stage1_config.PPO_LAMBDA),
+                "entropy_start": float(stage1_config.PPO_ENTROPY_START),
+                "entropy_end": float(stage1_config.PPO_ENTROPY_END),
+                "kl_mode": "exact_analytical",
+                "reward_mode": "feasible_only_posthoc_layerwise",
             },
         })
         workflow.log(
             f"  [data-points] Stage-1 structured RL data → {stage1_data_writer.run_dir}"
         )
 
+        wandb_logger = Stage1WandbLogger(
+            project=str(getattr(workflow, "wandb_project", "") or ""),
+            run_name=str(getattr(workflow, "wandb_run_name", "") or ""),
+            mode=str(getattr(workflow, "wandb_mode", "") or ""),
+            run_id=_stage1_run_id,
+            run_dir=os.path.dirname(workflow.stage1_step_info_file),
+            config={
+                "stage": "stage1",
+                "model_type": _stage1_model_type,
+                "dataset": str(workflow.data_path),
+                "total_layers": int(workflow.total_layers),
+                "episodes": int(workflow.stage1_rl_episode_limit),
+                "ppo_update_interval": int(stage1_config.PPO_UPDATE_INTERVAL),
+                "lr": float(workflow.stage1_ppo_lr_initial),
+                "optimizer": "AdamW",
+                "adam_eps": float(stage1_config.PPO_ADAM_EPS),
+                "weight_decay": float(stage1_config.PPO_WEIGHT_DECAY),
+                "gamma": float(stage1_config.PPO_GAMMA),
+                "gae_lambda": float(stage1_config.PPO_LAMBDA),
+                "entropy_start": float(stage1_config.PPO_ENTROPY_START),
+                "entropy_end": float(stage1_config.PPO_ENTROPY_END),
+                "kl_target": float(stage1_config.GTRXL_KL_TARGET),
+                "accuracy_tolerance": float(workflow.error_threshold),
+                "random_seed": int(getattr(workflow, "random_seed", 42)),
+            },
+            log_fn=workflow.log,
+        )
 
-        _stage1_parallel_runner = stage1_training._build_stage1_parallel_runner(workflow, baseline_metrics=baseline_metrics,
+        _stage1_parallel_runner = stage1_training._build_stage1_parallel_runner(
+            workflow,
+            baseline_metrics=baseline_metrics,
             base_tot_c=base_tot_c,
             constraint_limits={
                 "loss": float(limit_loss),
@@ -587,12 +572,6 @@ def run_stage1(workflow):
                 "metric2": float(limit_s),
             },
             eval_split_name=online_reward_split,
-            proxy_prev_metrics={
-                "loss": proxy_base_loss,
-                "metric1": proxy_base_p,
-                "metric2": proxy_base_s,
-                "cost": base_tot_c,
-            },
         )
         if _stage1_parallel_runner is not None:
             workflow.log(
@@ -608,7 +587,6 @@ def run_stage1(workflow):
         _stage1_parallel_model_forward_seconds = 0.0
         _stage1_parallel_model_forward_calls = 0
         _stage1_parallel_replay_seconds = 0.0
-        _stage1_parallel_detail_seconds = 0.0
 
         buffer = RecurrentRolloutBuffer()
 
@@ -618,6 +596,8 @@ def run_stage1(workflow):
         window_best_reward = float('-inf')
         window_best_cost = float('inf')
         window_best_config = None
+        window_feasible_count = 0
+        window_episode_count = 0
 
         workflow.total_episodes = workflow.stage1_rl_episode_limit or stage1_config.PPO_MAX_EPISODES
         workflow._reset_runtime_ppo_state()
@@ -627,8 +607,6 @@ def run_stage1(workflow):
             save_stage1_rl_checkpoint,
             load_stage1_rl_checkpoint,
             STAGE1_CHECKPOINT_FILENAME,
-            recover_stage1_detail_files,
-            stage1_detail_file_sizes,
         )
         stage1_checkpoint_path = os.path.join(
             os.path.dirname(workflow.stage1_step_info_file),
@@ -680,10 +658,6 @@ def run_stage1(workflow):
             stage1_data_writer.recover_jsonl_files(
                 ckpt.get("structured_jsonl_sizes")
             )
-            recover_stage1_detail_files(
-                step_info_details_dir,
-                ckpt.get("detail_file_sizes"),
-            )
             del _stage1_resume_metadata
             stage1_resume_start_episode = int(ckpt["completed_episodes"])
             gtrxl_ppo_update_count = int(ckpt["gtrxl_ppo_update_count"])
@@ -703,23 +677,12 @@ def run_stage1(workflow):
             stage1_prev_avg_reward[0] = ckpt.get("stage1_prev_avg_reward")
             stage1_warnings = list(ckpt.get("stage1_warnings", []))
             _ev_rt = ckpt.get("ev_runtime_state", {})
-            workflow.reward_history = deque(
-                _ev_rt.get("reward_history", []),
-                maxlen=stage1_config.RUNNING_REWARD_HISTORY_SIZE,
-            )
-            workflow.reward_mean = float(_ev_rt.get("reward_mean", 0.0))
-            workflow.reward_std = float(_ev_rt.get("reward_std", 1.0))
-            workflow._rebuild_reward_statistics_accumulators()
             workflow.current_episode = int(_ev_rt.get("current_episode", stage1_resume_start_episode))
 
             if "return_normalizer_mean" in _ev_rt:
                 workflow.return_normalizer.mean = float(_ev_rt["return_normalizer_mean"])
                 workflow.return_normalizer.var = float(_ev_rt["return_normalizer_var"])
                 workflow.return_normalizer.count = float(_ev_rt["return_normalizer_count"])
-            step_info_is_resuming[0] = True
-
-
-            step_info_chunk_anchor[0] = stage1_resume_start_episode
             workflow.log(
                 f"  已恢复至回合 {stage1_resume_start_episode}，"
                 f"将从回合 {stage1_resume_start_episode + 1} "
@@ -740,12 +703,11 @@ def run_stage1(workflow):
         _stage1_episode_iter = range(
             stage1_resume_start_episode, workflow.stage1_rl_episode_limit,
         )
-        for episode in _stage1_episode_iter:
+        try:
+          for episode in _stage1_episode_iter:
 
             current_lr, current_entropy = workflow.update_hyperparameters(optimizer, episode)
 
-
-            _handled_via_parallel = False
             if _stage1_parallel_runner is not None:
                 if not _stage1_parallel_stash:
                     _window_idx_for_runner = episode // stage1_config.PPO_UPDATE_INTERVAL
@@ -754,9 +716,7 @@ def run_stage1(workflow):
                     _stage1_parallel_window_t0 = time.time()
                     _stage1_parallel_window_idx = _window_idx_for_runner
                     _stage1_parallel_replay_seconds = 0.0
-                    _stage1_parallel_detail_seconds = 0.0
                     _stage1_parallel_collect_t0 = time.time()
-
 
                     _rollouts = _stage1_parallel_runner.run_window(
                         gtrxl_net=gtrxl_net,
@@ -797,226 +757,37 @@ def run_stage1(workflow):
                         )
                 rollout = _stage1_parallel_stash.popleft()
                 _stage1_parallel_replay_t0 = time.time()
-
-                buffer.start_episode()
-                for _k in range(len(rollout.actions_g)):
-                    buffer.add_step(
-                        cont_feat=rollout.cont_features[_k],
-                        layer_idx=rollout.layer_indices[_k],
-                        prev_g=rollout.prev_g_actions[_k],
-                        action_g=rollout.actions_g[_k],
-                        logprob=rollout.logprobs[_k],
-                        reward=rollout.rewards[_k],
-                        value=rollout.values[_k],
-                        done=rollout.dones[_k],
-                        gelu_mask=rollout.gelu_masks[_k],
-                    )
-                buffer.end_episode()
-                episode_reward = float(rollout.episode_reward)
-                step_infos = [dict(_si) for _si in rollout.step_infos]
-                for _so_idx, _si in enumerate(step_infos):
-                    _si["step_global"] = episode * workflow.total_layers + _so_idx
-                    _si["episode_id"] = episode
-                    _si["current_lr"] = current_lr
-                    _si["current_entropy_coef"] = current_entropy
-
-
-                env.gelu_config = list(rollout.gelu_config)
-                env.softmax_config = list(rollout.softmax_config)
-                env.accumulated_cost = float(rollout.episode_cost)
-                env.current_episode_metrics = (
-                    dict(rollout.final_config_metrics)
-                    if rollout.final_config_metrics is not None
-                    else None
-                )
+                buffer.append_rollout(rollout)
                 _stage1_parallel_replay_seconds += (
                     time.time() - _stage1_parallel_replay_t0
                 )
-                _handled_via_parallel = True
-
-            if not _handled_via_parallel:
-
-                state = env.reset()
-                prev_g_idx = stage1_config.SOS_TOKEN_GELU
-
-
-                seq_cont_feats = torch.empty(
-                    (1, workflow.total_layers, stage1_config.POLICY_CONTINUOUS_DIM),
-                    dtype=torch.float32,
+            else:
+                rollout = stage1_training.collect_stage1_episode(
+                    env=env,
+                    policy=gtrxl_net,
                     device=workflow.device,
+                    total_layers=workflow.total_layers,
                 )
-                seq_layer_indices = torch.empty(
-                    (1, workflow.total_layers), dtype=torch.long, device=workflow.device,
-                )
-                seq_prev_g = torch.empty(
-                    (1, workflow.total_layers), dtype=torch.long, device=workflow.device,
-                )
-                seq_gelu_masks = torch.empty(
-                    (1, workflow.total_layers, int(stage1_config.STAGE1_GELU_ACTION_MASK.size)),
-                    dtype=torch.bool,
-                    device=workflow.device,
-                )
-                gelu_mask_np, gelu_mask_t = _get_stage1_gelu_mask_templates(workflow.device)
-                seq_gelu_masks.copy_(gelu_mask_t.view(1, 1, -1).expand_as(seq_gelu_masks))
+                buffer.append_rollout(rollout)
 
-                episode_reward = 0
-                step_infos = []
-                transition_records = []
-                logprob_tensors = []
-                value_tensors = []
-                gelu_prob_tensors = []
-                buffer.start_episode()
-                gtrxl_net.eval()
-
-                for step in range(workflow.total_layers):
-
-
-                    N = workflow.total_layers
-                    layer_idx = int(np.argmax(state[0:N]))
-                    cont_feat_np = env.get_policy_cont_features()
-                    cont_feat_record = np.asarray(cont_feat_np, dtype=np.float32)
-
-                    cont_feat_t = torch.as_tensor(
-                        cont_feat_record, dtype=torch.float32, device=workflow.device
-                    )
-
-
-                    seq_cont_feats[0, step].copy_(cont_feat_t)
-                    seq_layer_indices[0, step] = int(layer_idx)
-                    seq_prev_g[0, step] = int(prev_g_idx)
-
-
-                    full_cont = seq_cont_feats[:, : step + 1, :]
-                    full_layer = seq_layer_indices[:, : step + 1]
-                    full_prev_g = seq_prev_g[:, : step + 1]
-                    full_gelu_mask = seq_gelu_masks[:, : step + 1, :]
-
-
-                    with torch.no_grad():
-                        gelu_action, logprob, value, gelu_probs =\
-                            gtrxl_net.get_action_and_logprob(
-                                full_cont, full_layer, full_prev_g,
-                                return_probs=True, gelu_mask=full_gelu_mask
-                            )
-
-
-                    gelu_action_idx = int(gelu_action.item())
-                    next_state, reward, done, info = env.step(gelu_action_idx)
-                    logprob_tensors.append(logprob.detach())
-                    value_tensors.append(value.detach())
-                    gelu_prob_tensors.append(gelu_probs.detach())
-
-
-                    step_info = {
-                        'step_global': episode * workflow.total_layers + step,
-                        'episode_id': episode,
-                        'layer_index': info['layer_index'],
-                        'state_vector': state.tolist(),
-                        'gelu_action_index': gelu_action_idx,
-                        'gelu_action_degree': int(stage1_config.GELU_MAP[gelu_action_idx]),
-                        'step_reward': float(reward),
-                        'done': bool(done),
-                        'logprob': None,
-                        'curr_gelu_degree': info['curr_gelu_degree'],
-                        'curr_softmax_degree': info['curr_softmax_degree'],
-                        'gelu_prob_dist': None,
-                        'critic_value': None,
-                        'accumulated_cost': info['accumulated_cost'],
-                        'gelu_config': info['gelu_config'],
-                        'softmax_config': info['softmax_config'],
-                        'current_lr': current_lr,
-                        'current_entropy_coef': current_entropy
-                    }
-                    step_infos.append(step_info)
-
-                    transition_records.append(
-                        (
-                            cont_feat_record,
-                            layer_idx,
-                            prev_g_idx,
-                            gelu_action_idx,
-                            reward,
-                            float(done),
-                            gelu_mask_np,
-                        )
-                    )
-
-
-                    prev_g_idx = gelu_action_idx
-
-                    episode_reward += reward
-                    state = next_state
-
-                logprob_values = _stage1_scalar_tensors_to_float_list(logprob_tensors)
-                critic_values = _stage1_scalar_tensors_to_float_list(value_tensors)
-                gelu_prob_dists = _stage1_prob_tensors_to_nested_lists(gelu_prob_tensors)
-                for idx, step_info in enumerate(step_infos):
-                    step_info["logprob"] = logprob_values[idx]
-                    step_info["critic_value"] = critic_values[idx]
-                    step_info["gelu_prob_dist"] = gelu_prob_dists[idx]
-
-
-                for idx, (
-                    cont_feat_record,
-                    layer_idx,
-                    prev_g_record,
-                    action_g_record,
-                    reward_record,
-                    done_record,
-                    gelu_mask_record,
-                ) in enumerate(transition_records):
-                    buffer.add_step(
-                        cont_feat=cont_feat_record,
-                        layer_idx=layer_idx,
-                        prev_g=prev_g_record,
-                        action_g=action_g_record,
-                        logprob=logprob_values[idx],
-                        reward=reward_record,
-                        value=critic_values[idx],
-                        done=done_record,
-                        gelu_mask=gelu_mask_record,
-                    )
-                buffer.end_episode()
+            episode_reward = float(rollout.episode_reward)
             episode_rewards.append(episode_reward)
             stage1_completed_episodes = episode + 1
 
-
-            if hasattr(env, 'current_episode_metrics') and env.current_episode_metrics is not None:
-                episode_losses.append(env.current_episode_metrics['loss'])
-                episode_metric1s.append(env.current_episode_metrics['metric1'])
-                episode_metric2s.append(env.current_episode_metrics['metric2'])
-            else:
-                episode_losses.append(base_loss)
-                episode_metric1s.append(base_p)
-                episode_metric2s.append(base_s)
-
-
-            workflow.update_reward_statistics(episode_reward)
-
-            _stage1_detail_t0 = time.time()
-            chunk_f = _open_stage1_chunk(episode + 1)
-            chunk_f.write(f"--- 回合（Episode） {episode + 1} (奖励Reward={episode_reward:.4f}) ---\n")
-            for si in step_infos:
-                workflow._write_step_info(si, chunk_f)
-                chunk_f.write("\n")
-                stage1_data_writer.write_step(si)
-            chunk_f.flush()
-            if _handled_via_parallel:
-                _stage1_parallel_detail_seconds += (
-                    time.time() - _stage1_detail_t0
-                )
-
-
             _episode_metrics = (
-                dict(env.current_episode_metrics)
-                if getattr(env, "current_episode_metrics", None) is not None
+                dict(rollout.final_config_metrics)
+                if rollout.final_config_metrics is not None
                 else {
                     "loss": base_loss,
                     "metric1": base_p,
                     "metric2": base_s,
-                    "cost": env.accumulated_cost,
+                    "cost": float(rollout.episode_cost),
                 }
             )
+            episode_losses.append(float(_episode_metrics["loss"]))
+            episode_metric1s.append(float(_episode_metrics["metric1"]))
+            episode_metric2s.append(float(_episode_metrics["metric2"]))
+
             _episode_feasible = bool(
                 workflow._candidate_meets_constraints(
                     float(_episode_metrics["loss"]),
@@ -1027,10 +798,14 @@ def run_stage1(workflow):
                     float(limit_s),
                 )
             )
+            window_episode_count += 1
+            if _episode_feasible:
+                window_feasible_count += 1
+
             final_config = {
-                'gelu': np.array(env.gelu_config),
-                'softmax': np.array(env.softmax_config),
-                'cost': env.accumulated_cost,
+                'gelu': np.array(rollout.gelu_config, dtype=int),
+                'softmax': np.array(rollout.softmax_config, dtype=int),
+                'cost': float(rollout.episode_cost),
                 'reward': episode_reward,
                 'feasible': _episode_feasible,
                 'selection_status': 'selected' if _episode_feasible else 'infeasible',
@@ -1038,18 +813,18 @@ def run_stage1(workflow):
                     'loss': float(_episode_metrics["loss"]),
                     'metric1': float(_episode_metrics["metric1"]),
                     'metric2': float(_episode_metrics["metric2"]),
-                    'cost': float(env.accumulated_cost),
+                    'cost': float(rollout.episode_cost),
                 },
                 'dataset_protocol_hash': workflow.dataset_protocol_hash,
             }
 
             if episode_reward > window_best_reward:
                 window_best_reward = episode_reward
-                window_best_cost = env.accumulated_cost
+                window_best_cost = float(rollout.episode_cost)
                 window_best_config = {
-                    'gelu': np.array(env.gelu_config),
-                    'softmax': np.array(env.softmax_config),
-                    'cost': env.accumulated_cost,
+                    'gelu': np.array(rollout.gelu_config, dtype=int),
+                    'softmax': np.array(rollout.softmax_config, dtype=int),
+                    'cost': float(rollout.episode_cost),
                     'reward': episode_reward,
                     'feasible': _episode_feasible,
                     'selection_status': 'selected' if _episode_feasible else 'infeasible',
@@ -1064,10 +839,10 @@ def run_stage1(workflow):
             if _episode_feasible:
                 if not _prev_best_feasible:
                     _stage1_is_new_best = True
-                elif env.accumulated_cost < best_cost - 1e-8:
+                elif float(rollout.episode_cost) < best_cost - 1e-8:
                     _stage1_is_new_best = True
                 elif (
-                    abs(env.accumulated_cost - best_cost) <= 1e-8
+                    abs(float(rollout.episode_cost) - best_cost) <= 1e-8
                     and episode_reward > best_reward
                 ):
                     _stage1_is_new_best = True
@@ -1079,15 +854,15 @@ def run_stage1(workflow):
                 )
             if _stage1_is_new_best:
                 best_reward = episode_reward
-                best_cost = env.accumulated_cost
+                best_cost = float(rollout.episode_cost)
                 best_config = final_config.copy()
                 workflow.log(
                     f"  回合（Episode） {episode+1}: 新最优！（New Best!） "
-                    f"奖励（Reward）={episode_reward:.4f}, 成本（Cost）={env.accumulated_cost:.2f}, "
+                    f"奖励（Reward）={episode_reward:.4f}, 成本（Cost）={float(rollout.episode_cost):.2f}, "
                     f"可行（Feasible）={_episode_feasible}"
                 )
-                workflow.log(f"    GELU配置: {env.gelu_config}")
-                workflow.log(f"    Softmax配置: {env.softmax_config}")
+                workflow.log(f"    GELU配置: {rollout.gelu_config}")
+                workflow.log(f"    Softmax配置: {rollout.softmax_config}")
 
             stage1_data_writer.write_episode({
                 "episode": int(episode + 1),
@@ -1098,14 +873,12 @@ def run_stage1(workflow):
                 "loss": float(_episode_metrics["loss"]),
                 "metric1": float(_episode_metrics["metric1"]),
                 "metric2": float(_episode_metrics["metric2"]),
-                "cost": float(env.accumulated_cost),
+                "cost": float(rollout.episode_cost),
                 "feasible": bool(_episode_feasible),
-                "gelu": np.asarray(env.gelu_config, dtype=int).tolist(),
-                "softmax": np.asarray(env.softmax_config, dtype=int).tolist(),
+                "gelu": [int(x) for x in rollout.gelu_config],
+                "softmax": [int(x) for x in rollout.softmax_config],
                 "current_lr": float(current_lr),
                 "current_entropy_coef": float(current_entropy),
-                "reward_mean": float(workflow.reward_mean),
-                "reward_std": float(workflow.reward_std),
                 "is_new_best": _stage1_is_new_best,
                 "best_reward_so_far": float(best_reward),
                 "best_cost_so_far": float(best_cost),
@@ -1123,9 +896,16 @@ def run_stage1(workflow):
             if (episode + 1) % stage1_config.PPO_UPDATE_INTERVAL == 0:
                 _stage1_ppo_update_t0 = time.time()
                 try:
-                    policy_loss, value_loss, entropy = stage1_training.ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, workflow.device,
-                        entropy_coef=current_entropy,
-                        ppo_update_step=gtrxl_ppo_update_count
+                    policy_loss, value_loss, entropy, update_metrics = (
+                        stage1_training.ppo_update_gtrxl(
+                            workflow,
+                            gtrxl_net,
+                            optimizer,
+                            buffer,
+                            workflow.device,
+                            entropy_coef=current_entropy,
+                            ppo_update_step=gtrxl_ppo_update_count,
+                        )
                     )
                 except ElasticGPUFailure:
                     raise
@@ -1159,7 +939,6 @@ def run_stage1(workflow):
                     _stage1_parallel_known_seconds = (
                         _stage1_parallel_collect_seconds
                         + _stage1_parallel_replay_seconds
-                        + _stage1_parallel_detail_seconds
                         + _stage1_ppo_update_seconds
                     )
                     _stage1_parallel_other_seconds = max(
@@ -1179,8 +958,6 @@ def run_stage1(workflow):
                         "model_forward_seconds": float(_stage1_parallel_model_forward_seconds),
                         "model_forward_calls": int(_stage1_parallel_model_forward_calls),
                         "replay_seconds": float(_stage1_parallel_replay_seconds),
-                        "detail_seconds": float(_stage1_parallel_detail_seconds),
-                        "report_write_seconds": float(_stage1_parallel_detail_seconds),
                         "ppo_update_seconds": float(_stage1_ppo_update_seconds),
                         "other_seconds": float(_stage1_parallel_other_seconds),
                         "throughput_ep_per_hour": float(_stage1_parallel_ep_per_hour),
@@ -1198,8 +975,6 @@ def run_stage1(workflow):
                         f"collect={_stage1_parallel_collect_seconds:.3f}s "
                         f"model_forward={_stage1_parallel_model_forward_seconds:.3f}s "
                         f"replay={_stage1_parallel_replay_seconds:.3f}s "
-                        f"detail={_stage1_parallel_detail_seconds:.3f}s "
-                        f"report_write={_stage1_parallel_detail_seconds:.3f}s "
                         f"ppo_update={_stage1_ppo_update_seconds:.3f}s "
                         f"other={_stage1_parallel_other_seconds:.3f}s "
                         f"throughput={_stage1_parallel_ep_per_hour:.1f}ep/h"
@@ -1210,16 +985,41 @@ def run_stage1(workflow):
                     _stage1_parallel_model_forward_seconds = 0.0
                     _stage1_parallel_model_forward_calls = 0
                     _stage1_parallel_replay_seconds = 0.0
-                    _stage1_parallel_detail_seconds = 0.0
 
-                avg_reward = np.mean(episode_rewards[-stage1_config.PPO_UPDATE_INTERVAL:])
+                win_slice = slice(-stage1_config.PPO_UPDATE_INTERVAL, None)
+                avg_reward = float(np.mean(episode_rewards[win_slice]))
+                avg_loss = float(np.mean(episode_losses[win_slice]))
+                avg_m1 = float(np.mean(episode_metric1s[win_slice]))
+                avg_m2 = float(np.mean(episode_metric2s[win_slice]))
+                window_feasible_rate = float(window_feasible_count) / float(max(1, window_episode_count))
+                window_feasible_count = 0
+                window_episode_count = 0
+
+                _active_cache = (
+                    getattr(workflow, "_stage1_worker_eval_cache", None)
+                    if _stage1_parallel_runner is not None
+                    else getattr(workflow, "_eval_cache", None)
+                )
+                _cache_hit_rate = None
+                if _active_cache is not None:
+                    _hits = float(getattr(_active_cache, "hits", 0))
+                    _misses = float(getattr(_active_cache, "misses", 0))
+                    if (_hits + _misses) > 0:
+                        _cache_hit_rate = _hits / (_hits + _misses)
+
                 stage1_data_writer.write_ppo_update({
                     "update": int(gtrxl_ppo_update_count),
                     "episode": int(episode + 1),
                     "policy_loss": float(policy_loss),
                     "value_loss": float(value_loss),
                     "entropy": float(entropy),
-                    "avg_reward": float(avg_reward),
+                    "exact_kl": float(update_metrics["exact_kl"]),
+                    "kl_early_stop": bool(update_metrics["kl_early_stop"]),
+                    "clip_fraction": float(update_metrics["clip_fraction"]),
+                    "explained_variance": float(update_metrics["explained_variance"]),
+                    "n_epochs_ran": int(update_metrics["n_epochs_ran"]),
+                    "avg_reward": avg_reward,
+                    "window_feasible_rate": window_feasible_rate,
                     "current_lr": float(optimizer.param_groups[0]["lr"]),
                     "current_entropy_coef": float(current_entropy),
                     "best_reward_so_far": float(best_reward),
@@ -1227,15 +1027,51 @@ def run_stage1(workflow):
                     "buffer_episodes": int(stage1_config.PPO_UPDATE_INTERVAL),
                     "parallel": _stage1_parallel_update_payload,
                 })
-                warmup_status = "warmup" if gtrxl_ppo_update_count <= stage1_config.GTRXL_WARMUP_STEPS else "normal"
+                wandb_logger.log(
+                    {
+                        "stage1/episode": int(episode + 1),
+                        "stage1/update": int(gtrxl_ppo_update_count),
+                        "stage1/avg_reward": avg_reward,
+                        "stage1/avg_loss": avg_loss,
+                        "stage1/avg_metric1": avg_m1,
+                        "stage1/avg_metric2": avg_m2,
+                        "stage1/window_feasible_rate": window_feasible_rate,
+                        "stage1/best_reward": float(best_reward),
+                        "stage1/best_cost": (
+                            float(best_cost) if math.isfinite(best_cost) else None
+                        ),
+                        "stage1/best_feasible": bool(
+                            best_config.get("feasible", False)
+                            if best_config is not None else False
+                        ),
+                        "stage1/policy_loss": float(policy_loss),
+                        "stage1/value_loss": float(value_loss),
+                        "stage1/entropy": float(entropy),
+                        "stage1/exact_kl": float(update_metrics["exact_kl"]),
+                        "stage1/kl_early_stop": int(bool(update_metrics["kl_early_stop"])),
+                        "stage1/clip_fraction": float(update_metrics["clip_fraction"]),
+                        "stage1/explained_variance": float(update_metrics["explained_variance"]),
+                        "stage1/lr": float(optimizer.param_groups[0]["lr"]),
+                        "stage1/entropy_coef": float(current_entropy),
+                        "stage1/cache_hit_rate": _cache_hit_rate,
+                        "stage1/ppo_update_seconds": float(_stage1_ppo_update_seconds),
+                    },
+                    step=int(episode + 1),
+                )
                 _log_rounded_box(
                     workflow.log,
                     [
                         f"回合（Episode） {episode + 1}",
-                        f"平均奖励: {avg_reward:.4f}, 策略损失: {policy_loss:.4f}, 价值损失: {value_loss:.4f}, 熵: {entropy:.4f}",
                         (
-                            f"[GTrXL调度] LR: {optimizer.param_groups[0]['lr']:.6f}, "
-                            f"熵系数: {current_entropy:.6f}, 更新次数: #{gtrxl_ppo_update_count} ({warmup_status})"
+                            f"平均奖励: {avg_reward:.4f}, 可行率: {window_feasible_rate:.1%}, "
+                            f"策略损失: {policy_loss:.4f}, 价值损失: {value_loss:.4f}"
+                        ),
+                        (
+                            f"[PPO] 熵: {entropy:.4f}, Exact-KL: {update_metrics['exact_kl']:.5f}, "
+                            f"Clip: {update_metrics['clip_fraction']:.3f}, "
+                            f"EV: {update_metrics['explained_variance']:.3f}, "
+                            f"LR: {optimizer.param_groups[0]['lr']:.6f}, 熵系数: {current_entropy:.6f}, "
+                            f"更新: #{gtrxl_ppo_update_count}"
                         ),
                     ],
                 )
@@ -1253,13 +1089,14 @@ def run_stage1(workflow):
                     _s1_best_lines = []
                     if best_config is not None:
                         _s1_best_lines.append(
-                            f"Reward-Best: {best_config.get('reward', 0):.4f}  "
-                            f"成本: {best_config.get('cost', 0):.2f}"
+                            f"Best: reward={best_config.get('reward', 0):.4f}  "
+                            f"cost={best_config.get('cost', 0):.2f}  "
+                            f"feasible={best_config.get('feasible', False)}"
                         )
                         _s1_best_lines.append(f"  GELU:    {list(best_config.get('gelu', []))}")
                         _s1_best_lines.append(f"  Softmax: {list(best_config.get('softmax', []))}")
                     else:
-                        _s1_best_lines.append("Reward-Best: 尚未找到")
+                        _s1_best_lines.append("Best: 尚未找到")
                     _s1_remain = workflow.stage1_rl_episode_limit - (episode + 1)
                     _s1_eta = _s1_avg_ep * _s1_remain
                     _s1_progress_title = (
@@ -1288,11 +1125,6 @@ def run_stage1(workflow):
                     if reward_drop > stage1_config.REWARD_DROP_WARNING_THRESHOLD:
                         window_start_ep = episode + 1 - stage1_config.PPO_UPDATE_INTERVAL + 1
                         window_end_ep = episode + 1
-                        involved_files = sorted(set(
-                            _get_stage1_chunk_filename(e)
-                            for e in range(window_start_ep, window_end_ep + 1)
-                        ))
-                        involved_basenames = [os.path.basename(fp) for fp in involved_files]
                         warn_msg = {
                             "type": "阶段1奖励骤降",
                             "window": gtrxl_ppo_update_count,
@@ -1301,7 +1133,6 @@ def run_stage1(workflow):
                             "drop": float(reward_drop),
                             "threshold": float(stage1_config.REWARD_DROP_WARNING_THRESHOLD),
                             "episode_range": (window_start_ep, window_end_ep),
-                            "detail_files": involved_basenames,
                         }
                         stage1_warnings.append(warn_msg)
                         workflow.log(
@@ -1315,22 +1146,9 @@ def run_stage1(workflow):
                 window_best_cost = float('inf')
                 window_best_config = None
 
-                if (episode + 1) < workflow.stage1_rl_episode_limit:
-                    env.prev_episode_metrics = {
-                        "loss": proxy_base_loss,
-                        "metric1": proxy_base_p,
-                        "metric2": proxy_base_s,
-                        "cost": base_tot_c,
-                    }
-                    env.current_episode_metrics = None
-
-
-                if step_info_chunk_file[0] is not None:
-                    step_info_chunk_file[0].flush()
                 _stage1_structured_jsonl_sizes = (
                     stage1_data_writer.committed_jsonl_sizes()
                 )
-                _stage1_detail_file_sizes = stage1_detail_file_sizes(step_info_details_dir)
                 save_stage1_rl_checkpoint(
                     path=stage1_checkpoint_path,
                     gtrxl_net=gtrxl_net,
@@ -1351,9 +1169,6 @@ def run_stage1(workflow):
                     window_best_cost=window_best_cost,
                     window_best_config=window_best_config,
                     ev_runtime_state={
-                        "reward_history": list(workflow.reward_history),
-                        "reward_mean": float(workflow.reward_mean),
-                        "reward_std": float(workflow.reward_std),
                         "current_episode": int(workflow.current_episode),
                         "return_normalizer_mean": float(workflow.return_normalizer.mean),
                         "return_normalizer_var": float(workflow.return_normalizer.var),
@@ -1364,7 +1179,6 @@ def run_stage1(workflow):
                     dataset_protocol_hash=workflow.dataset_protocol_hash,
                     structured_run_id=stage1_data_writer.run_id,
                     structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
-                    detail_file_sizes=_stage1_detail_file_sizes,
                     cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
                 )
                 if not _stage1_reached_episode_cap:
@@ -1380,13 +1194,8 @@ def run_stage1(workflow):
                     f"\n  [优雅停止] 已检测到停止请求，正在保存 Stage-1 checkpoint "
                     f"(episode={episode + 1}) ..."
                 )
-                if step_info_chunk_file[0] is not None:
-                    step_info_chunk_file[0].flush()
                 _stage1_structured_jsonl_sizes = (
                     stage1_data_writer.committed_jsonl_sizes()
-                )
-                _stage1_detail_file_sizes = stage1_detail_file_sizes(
-                    step_info_details_dir
                 )
                 save_stage1_rl_checkpoint(
                     path=stage1_checkpoint_path,
@@ -1408,9 +1217,6 @@ def run_stage1(workflow):
                     window_best_cost=window_best_cost,
                     window_best_config=window_best_config,
                     ev_runtime_state={
-                        "reward_history": list(workflow.reward_history),
-                        "reward_mean": float(workflow.reward_mean),
-                        "reward_std": float(workflow.reward_std),
                         "current_episode": int(workflow.current_episode),
                         "return_normalizer_mean": float(workflow.return_normalizer.mean),
                         "return_normalizer_var": float(workflow.return_normalizer.var),
@@ -1421,7 +1227,6 @@ def run_stage1(workflow):
                     dataset_protocol_hash=workflow.dataset_protocol_hash,
                     structured_run_id=stage1_data_writer.run_id,
                     structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
-                    detail_file_sizes=_stage1_detail_file_sizes,
                     cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
                 )
                 consume_stop_flag_file(stage1_stop_flag_path)
@@ -1434,6 +1239,14 @@ def run_stage1(workflow):
                     "best_config": best_config,
                 })
                 stage1_data_writer.close()
+                wandb_logger.finish({
+                    "status": "stopped",
+                    "completed_episodes": int(episode + 1),
+                    "best_reward": float(best_reward),
+                    "best_cost": (
+                        float(best_cost) if math.isfinite(best_cost) else None
+                    ),
+                })
                 if workflow.run_output_dir:
                     update_persistent_metadata_stage(
                         workflow.run_output_dir, "stage1_search", "in_progress",
@@ -1450,10 +1263,19 @@ def run_stage1(workflow):
                 )
                 uninstall_graceful_stop_handler()
                 raise SystemExit(0)
-
-        if step_info_chunk_file[0] is not None:
-            step_info_chunk_file[0].close()
-            step_info_chunk_file[0] = None
+        finally:
+            if wandb_logger.enabled:
+                wandb_logger.finish({
+                    "completed_episodes": int(stage1_completed_episodes),
+                    "best_reward": float(best_reward),
+                    "best_cost": (
+                        float(best_cost) if math.isfinite(best_cost) else None
+                    ),
+                    "best_feasible": bool(
+                        best_config.get("feasible", False)
+                        if best_config is not None else False
+                    ),
+                })
 
         if stage1_warnings:
             _write_warning_report(stage1_warning_file, stage1_warnings, stage_label="阶段1（Stage-1 RL）")
@@ -1464,9 +1286,6 @@ def run_stage1(workflow):
         if stage1_completed_episodes > stage1_resume_start_episode:
             _stage1_structured_jsonl_sizes = (
                 stage1_data_writer.committed_jsonl_sizes()
-            )
-            _stage1_detail_file_sizes = stage1_detail_file_sizes(
-                step_info_details_dir
             )
             save_stage1_rl_checkpoint(
                 path=stage1_checkpoint_path,
@@ -1488,9 +1307,6 @@ def run_stage1(workflow):
                 window_best_cost=window_best_cost,
                 window_best_config=window_best_config,
                 ev_runtime_state={
-                    "reward_history": list(workflow.reward_history),
-                    "reward_mean": float(workflow.reward_mean),
-                    "reward_std": float(workflow.reward_std),
                     "current_episode": int(workflow.current_episode),
                     "return_normalizer_mean": float(workflow.return_normalizer.mean),
                     "return_normalizer_var": float(workflow.return_normalizer.var),
@@ -1501,7 +1317,6 @@ def run_stage1(workflow):
                 dataset_protocol_hash=workflow.dataset_protocol_hash,
                 structured_run_id=stage1_data_writer.run_id,
                 structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
-                detail_file_sizes=_stage1_detail_file_sizes,
                 cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
             )
             workflow.log(f"  [完成] Stage-1 最终 checkpoint 已保存 → {stage1_checkpoint_path}")
@@ -1540,11 +1355,13 @@ def run_stage1(workflow):
             )
             torch.save(
                 {
-                    "version": 1,
+                    "version": 2,
                     "kind": "stage1_gtrxl_policy",
                     "net_state_dict": gtrxl_net.state_dict(),
                     "arch": {
                         "num_layers": int(workflow.total_layers),
+                        "num_actions": int(stage1_config.NUM_GELU_ACTIONS),
+                        "continuous_dim": int(stage1_config.POLICY_CONTINUOUS_DIM),
                         "d_model": int(stage1_config.GTRXL_D_MODEL),
                         "n_heads": int(stage1_config.GTRXL_N_HEADS),
                         "n_gtrxl_layers": int(stage1_config.GTRXL_N_LAYERS),

@@ -1,41 +1,30 @@
-"""Stage-1 GAE, PPO updates and rollout collection over the shared workflow state."""
+"""Stage-1 GAE, standard PPO updates, and shared single/multi-GPU rollout collection."""
 
 from __future__ import annotations
 
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.distributions import Categorical, kl_divergence
+
 from rfr.search.rl.stage1 import config as stage1_config
+from rfr.search.rl.stage1.env import TransformerOptEnv
 from rfr.search.rl.stage1.rollout import (
-    _get_stage1_gelu_mask_templates,
-    _stage1_prob_tensors_to_nested_lists,
+    _stage1_logits_tensors_to_numpy_list,
     _stage1_scalar_tensors_to_float_list,
 )
-from rfr.search.rl.stage1.env import TransformerOptEnv
-
-def compute_gae(workflow, rewards, values, dones, gamma=stage1_config.PPO_GAMMA, lam=stage1_config.PPO_LAMBDA):
-    """Compute generalized advantage estimates for one rollout."""
-    advantages = []
-    gae = 0
 
 
-    for t in reversed(range(len(rewards))):
-        if t == len(rewards) - 1:
-            next_value = 0
-        else:
-            next_value = values[t + 1]
-
-        delta = rewards[t] + gamma * next_value * (1 - dones[t]) - values[t]
-        gae = delta + gamma * lam * (1 - dones[t]) * gae
-        advantages.insert(0, gae)
-
-    advantages = torch.tensor(advantages, dtype=torch.float32)
-    returns = advantages + values
-
-    return advantages, returns
-
-def compute_gae_batch(workflow, rewards, values, dones, gamma=stage1_config.PPO_GAMMA, lam=stage1_config.PPO_LAMBDA):
-    """Batch GAE over all episodes while staying on the tensor device."""
+def compute_gae_batch(
+    workflow,
+    rewards,
+    values,
+    dones,
+    gamma=stage1_config.PPO_GAMMA,
+    lam=stage1_config.PPO_LAMBDA,
+):
+    """Batch GAE over complete episodes while staying on the tensor device."""
+    del workflow
     advantages = torch.zeros_like(rewards, dtype=torch.float32)
     gae = torch.zeros(rewards.size(0), dtype=torch.float32, device=rewards.device)
 
@@ -52,23 +41,21 @@ def compute_gae_batch(workflow, rewards, values, dones, gamma=stage1_config.PPO_
     returns = advantages + values
     return advantages, returns
 
-def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
-                      mini_batch_episodes=stage1_config.GTRXL_MINI_BATCH_EPISODES, entropy_coef=None,
-                      ppo_update_step=0):
-    """Run one warm-started, entropy-regularized GTrXL PPO update."""
+
+def ppo_update_gtrxl(
+    workflow,
+    gtrxl_net,
+    optimizer,
+    buffer,
+    device,
+    mini_batch_episodes=stage1_config.GTRXL_MINI_BATCH_EPISODES,
+    entropy_coef=None,
+    ppo_update_step=0,
+):
+    """Run one standard PPO-Clip update with exact analytical KL early stopping."""
     if entropy_coef is None:
         entropy_coef = workflow.get_current_entropy_coef()
-
-
-    warmup_steps = max(1, int(stage1_config.GTRXL_WARMUP_STEPS))
-    if ppo_update_step < warmup_steps:
-        warmup_factor = (ppo_update_step + 1) / warmup_steps
-        current_lr = workflow.ppo_lr_initial * warmup_factor
-    else:
-        current_lr = workflow.ppo_lr_initial
-    for param_group in optimizer.param_groups:
-        param_group['lr'] = current_lr
-
+    entropy_coef = float(entropy_coef)
 
     _u_seed = (
         int(getattr(workflow, "random_seed", 42))
@@ -77,14 +64,34 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
     perm_generator = torch.Generator(device=device)
     perm_generator.manual_seed(_u_seed)
 
-    (cont_features, layer_indices, prev_g_actions,
-     actions_g, old_logprobs, rewards, values, dones, gelu_masks) = buffer.get_batch(device)
+    (
+        cont_features,
+        layer_indices,
+        prev_g_actions,
+        actions_g,
+        old_logprobs,
+        old_logits,
+        rewards,
+        values,
+        dones,
+    ) = buffer.get_batch(device)
 
     n_eps = cont_features.size(0)
     advantages, returns = compute_gae_batch(workflow, rewards, values, dones)
 
+    with torch.no_grad():
+        ret_var = returns.reshape(-1).var(unbiased=False)
+        if float(ret_var.item()) > 1e-12:
+            ev_pre = float(
+                (1.0 - (returns - values).reshape(-1).var(unbiased=False) / ret_var).item()
+            )
+        else:
+            ev_pre = 0.0
+
     adv_flat = advantages.reshape(-1)
-    advantages = (advantages - adv_flat.mean()) / (adv_flat.std() + 1e-8)
+    adv_std = adv_flat.std(unbiased=False)
+    if float(adv_std.item()) > 1e-8:
+        advantages = (advantages - adv_flat.mean()) / (adv_std + 1e-8)
 
     workflow.return_normalizer.update(returns)
     returns_normalized = workflow.return_normalizer.normalize(returns).to(
@@ -94,17 +101,23 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
         device=device, dtype=torch.float32
     )
 
-    last_policy_loss_t = None
-    last_value_loss_t = None
-    last_entropy_t = None
+    huber_loss_fn = nn.HuberLoss(reduction="none", delta=1.0)
+    policy_loss_sum = torch.zeros((), device=device)
+    value_loss_sum = torch.zeros((), device=device)
+    entropy_sum = torch.zeros((), device=device)
+    clip_frac_sum = torch.zeros((), device=device)
+    total_mb_count = 0
+    last_epoch_kl = 0.0
+    n_epochs_ran = 0
+    kl_early_stop = False
 
     was_training = bool(gtrxl_net.training)
     gtrxl_net.eval()
-    kl_early_stop = False
     try:
-        for epoch in range(stage1_config.PPO_K_EPOCHS):
+        for _epoch in range(stage1_config.PPO_K_EPOCHS):
             if kl_early_stop:
                 break
+            n_epochs_ran += 1
             ep_indices = torch.randperm(n_eps, generator=perm_generator, device=device)
             epoch_kl_acc_t = torch.zeros((), device=device)
             epoch_kl_count = 0
@@ -118,14 +131,17 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
                 mb_prev_g = prev_g_actions[mb_idx]
                 mb_act_g = actions_g[mb_idx]
                 mb_old_lp = old_logprobs[mb_idx]
+                mb_old_logits = old_logits[mb_idx]
                 mb_adv = advantages[mb_idx]
                 mb_ret = returns_normalized[mb_idx]
                 mb_old_val = values_normalized[mb_idx]
-                mb_gelu_mask = gelu_masks[mb_idx] if gelu_masks is not None else None
 
-                new_logprobs, entropy, new_values_raw = gtrxl_net.evaluate_actions(
-                    mb_cont, mb_layer, mb_prev_g, mb_act_g,
-                    gelu_mask=mb_gelu_mask
+                new_logprobs, entropy, new_values_raw, new_logits = gtrxl_net.evaluate_actions(
+                    mb_cont,
+                    mb_layer,
+                    mb_prev_g,
+                    mb_act_g,
+                    return_logits=True,
                 )
 
                 new_logprobs_flat = new_logprobs.reshape(-1)
@@ -138,244 +154,246 @@ def ppo_update_gtrxl(workflow, gtrxl_net, optimizer, buffer, device,
 
                 ratios = torch.exp(new_logprobs_flat - mb_old_lp_flat)
                 surr1 = ratios * mb_adv_flat
-                surr2 = torch.clamp(ratios, 1 - stage1_config.PPO_EPS_CLIP, 1 + stage1_config.PPO_EPS_CLIP) * mb_adv_flat
+                surr2 = (
+                    torch.clamp(
+                        ratios,
+                        1.0 - stage1_config.PPO_EPS_CLIP,
+                        1.0 + stage1_config.PPO_EPS_CLIP,
+                    )
+                    * mb_adv_flat
+                )
                 policy_loss = -torch.min(surr1, surr2).mean()
 
                 new_values_norm = workflow.return_normalizer.normalize(new_values_flat)
                 value_clipped = mb_old_val_flat + torch.clamp(
                     new_values_norm - mb_old_val_flat,
-                    -stage1_config.VALUE_CLIP_RANGE, stage1_config.VALUE_CLIP_RANGE
+                    -stage1_config.VALUE_CLIP_RANGE,
+                    stage1_config.VALUE_CLIP_RANGE,
                 )
-                huber_loss_fn = nn.HuberLoss(reduction='none', delta=1.0)
                 vl_unclipped = huber_loss_fn(new_values_norm, mb_ret_flat)
                 vl_clipped = huber_loss_fn(value_clipped, mb_ret_flat)
                 value_loss = torch.max(vl_unclipped, vl_clipped).mean()
 
-
                 mean_entropy = entropy_flat.mean()
-                mean_entropy_detached = mean_entropy.detach()
-                entropy_deficit = torch.relu(
-                    mean_entropy_detached.new_tensor(stage1_config.GTRXL_POLICY_ENTROPY_FLOOR)
-                    - mean_entropy_detached
+                loss = (
+                    policy_loss
+                    + stage1_config.PPO_VALUE_COEF * value_loss
+                    - entropy_coef * mean_entropy
                 )
-                effective_entropy_coef = (
-                    entropy_coef
-                    + stage1_config.GTRXL_ENTROPY_RECOVERY_MULTIPLIER * entropy_deficit
-                )
-
-                entropy_loss = -mean_entropy
-
-                loss = policy_loss + stage1_config.PPO_VALUE_COEF * value_loss + effective_entropy_coef * entropy_loss
 
                 optimizer.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(gtrxl_net.parameters(), 0.5)
                 optimizer.step()
 
-
                 with torch.no_grad():
-                    log_ratio = new_logprobs_flat - mb_old_lp_flat
-                    approx_kl_t = ((ratios - 1.0) - log_ratio).mean()
-                epoch_kl_acc_t += approx_kl_t.detach()
-                epoch_kl_count += 1
+                    exact_kl_t = kl_divergence(
+                        Categorical(logits=mb_old_logits),
+                        Categorical(logits=new_logits),
+                    ).mean()
+                    clip_frac_t = (
+                        (torch.abs(ratios - 1.0) > stage1_config.PPO_EPS_CLIP)
+                        .float()
+                        .mean()
+                    )
 
-                last_policy_loss_t = policy_loss.detach()
-                last_value_loss_t = value_loss.detach()
-                last_entropy_t = mean_entropy.detach()
+                epoch_kl_acc_t += exact_kl_t.detach()
+                epoch_kl_count += 1
+                policy_loss_sum += policy_loss.detach()
+                value_loss_sum += value_loss.detach()
+                entropy_sum += mean_entropy.detach()
+                clip_frac_sum += clip_frac_t.detach()
+                total_mb_count += 1
 
             if epoch_kl_count > 0:
-                avg_kl_t = epoch_kl_acc_t / float(epoch_kl_count)
-                avg_kl = float(avg_kl_t.item())
-                if avg_kl > 1.5 * stage1_config.GTRXL_KL_TARGET:
+                last_epoch_kl = float((epoch_kl_acc_t / float(epoch_kl_count)).item())
+                if last_epoch_kl > 1.5 * stage1_config.GTRXL_KL_TARGET:
                     kl_early_stop = True
     finally:
         gtrxl_net.train(was_training)
 
-    last_policy_loss = (
-        float(last_policy_loss_t.item()) if last_policy_loss_t is not None else 0.0
-    )
-    last_value_loss = (
-        float(last_value_loss_t.item()) if last_value_loss_t is not None else 0.0
-    )
-    last_entropy = float(last_entropy_t.item()) if last_entropy_t is not None else 0.0
-    return last_policy_loss, last_value_loss, last_entropy
+    denom = float(max(1, total_mb_count))
+    policy_loss_val = float((policy_loss_sum / denom).item())
+    value_loss_val = float((value_loss_sum / denom).item())
+    entropy_val = float((entropy_sum / denom).item())
+    clip_fraction_val = float((clip_frac_sum / denom).item())
+    metrics = {
+        "policy_loss": policy_loss_val,
+        "value_loss": value_loss_val,
+        "entropy": entropy_val,
+        "exact_kl": float(last_epoch_kl),
+        "kl_early_stop": bool(kl_early_stop),
+        "clip_fraction": clip_fraction_val,
+        "explained_variance": float(ev_pre),
+        "n_epochs_ran": int(n_epochs_ran),
+        "lr": float(optimizer.param_groups[0]["lr"]),
+        "entropy_coef": float(entropy_coef),
+    }
+    return policy_loss_val, value_loss_val, entropy_val, metrics
 
 
-def _stage1_collect_episode_in_worker(workflow, *, worker, episode_seed):
-    """Run one Stage-1 episode entirely on ``worker``'s own GPU.
-
-    Both the GTrXL policy rollout AND the terminal BERT forward run on
-    ``worker.device`` using ``worker.gtrxl_replica`` (a per-worker eval-mode
-    copy of the central policy, weight-synced each window). There is NO
-    shared policy + lock, so workers no longer serialize on policy access —
-    that is the speedup. Determinism is preserved: the action sample is
-    seeded from the worker's own device RNG with the GLOBAL-episode-index
-    ``episode_seed`` from the runner, and CUDA Philox is device-independent,
-    so episode ``g`` samples the same action on any GPU / any GPU count.
-
-    Returns an ``EpisodeRollout`` carrying per-step transitions plus
-    per-episode summary metrics for the central bookkeeping.
-    """
+def collect_stage1_episode(
+    *,
+    env,
+    policy,
+    device,
+    total_layers,
+    episode_seed=None,
+):
+    """Collect one complete Stage-1 episode (shared by single-GPU and multi-GPU paths)."""
     from rfr.search.rl.stage1.parallel_runner import EpisodeRollout
 
-    device = worker.device
-    policy = worker.gtrxl_replica
+    device = torch.device(device)
     if device.type == "cuda":
-
-
         torch.cuda.set_device(device)
 
-    env = worker.env
-    state = env.reset()
-
-
-    prev_g_idx = stage1_config.SOS_TOKEN_GELU
+    total_layers = int(total_layers)
+    env.reset()
+    prev_g_idx = int(stage1_config.SOS_TOKEN_GELU)
 
     seq_cont_feats = torch.empty(
-        (1, workflow.total_layers, stage1_config.POLICY_CONTINUOUS_DIM),
+        (1, total_layers, stage1_config.POLICY_CONTINUOUS_DIM),
         dtype=torch.float32,
         device=device,
     )
     seq_layer_indices = torch.empty(
-        (1, workflow.total_layers), dtype=torch.long, device=device,
+        (1, total_layers), dtype=torch.long, device=device,
     )
     seq_prev_g = torch.empty(
-        (1, workflow.total_layers), dtype=torch.long, device=device,
-    )
-    seq_gelu_masks = torch.empty(
-        (1, workflow.total_layers, int(stage1_config.STAGE1_GELU_ACTION_MASK.size)),
-        dtype=torch.bool,
-        device=device,
-    )
-    gelu_mask_np, gelu_mask_t = _get_stage1_gelu_mask_templates(device)
-    seq_gelu_masks.copy_(gelu_mask_t.view(1, 1, -1).expand_as(seq_gelu_masks))
-
-    rollout = EpisodeRollout(
-        cont_features=[], layer_indices=[], prev_g_actions=[],
-        actions_g=[], logprobs=[], rewards=[], values=[],
-        dones=[], gelu_masks=[],
-        episode_reward=0.0, episode_loss=0.0, episode_metric1=0.0,
-        episode_metric2=0.0, episode_cost=0.0,
-        gelu_config=[], softmax_config=[], final_config_metrics=None,
-        step_infos=[],
+        (1, total_layers), dtype=torch.long, device=device,
     )
 
-    episode_reward = 0.0
+    cont_features = []
+    layer_indices = []
+    prev_g_actions = []
+    actions_g = []
+    dones = []
     logprob_tensors = []
     value_tensors = []
-    gelu_prob_tensors = []
-    for step in range(workflow.total_layers):
-        N = workflow.total_layers
-        layer_idx = int(np.argmax(state[0:N]))
+    logits_tensors = []
+    terminal_info = {}
 
+    sample_generator = None
+    if episode_seed is not None:
+        sample_generator = torch.Generator(device=device)
 
-        cont_feat_np = env.get_policy_cont_features()
-        cont_feat_record = np.asarray(cont_feat_np, dtype=np.float32)
+    was_training = bool(policy.training)
+    policy.eval()
+    try:
+        for step in range(total_layers):
+            cont_feat_record = np.asarray(env.get_policy_cont_features(), dtype=np.float32)
+            cont_feat_t = torch.as_tensor(
+                cont_feat_record, dtype=torch.float32, device=device
+            )
 
-        cont_feat_t = torch.as_tensor(
-            cont_feat_record, dtype=torch.float32, device=device
-        )
+            seq_cont_feats[0, step].copy_(cont_feat_t)
+            seq_layer_indices[0, step] = int(step)
+            seq_prev_g[0, step] = int(prev_g_idx)
 
-        seq_cont_feats[0, step].copy_(cont_feat_t)
-        seq_layer_indices[0, step] = int(layer_idx)
-        seq_prev_g[0, step] = int(prev_g_idx)
+            full_cont = seq_cont_feats[:, : step + 1, :]
+            full_layer = seq_layer_indices[:, : step + 1]
+            full_prev_g = seq_prev_g[:, : step + 1]
 
-        full_cont = seq_cont_feats[:, : step + 1, :]
-        full_layer = seq_layer_indices[:, : step + 1]
-        full_prev_g = seq_prev_g[:, : step + 1]
-        full_gelu_mask = seq_gelu_masks[:, : step + 1, :]
+            if sample_generator is not None:
+                sample_generator.manual_seed((int(episode_seed) + step) & 0x7FFFFFFFFFFFFFFF)
 
-
-        if device.type == "cuda":
-            torch.cuda.manual_seed(int(episode_seed) + step)
-        else:
-            torch.manual_seed(int(episode_seed) + step)
-        with torch.no_grad():
-            gelu_action, logprob, value, gelu_probs =\
-                policy.get_action_and_logprob(
-                    full_cont, full_layer, full_prev_g,
-                    return_probs=True, gelu_mask=full_gelu_mask,
+            with torch.no_grad():
+                gelu_action, logprob, value, logits = policy.get_action_and_logprob(
+                    full_cont,
+                    full_layer,
+                    full_prev_g,
+                    return_logits=True,
+                    generator=sample_generator,
                 )
 
+            gelu_action_idx = int(gelu_action.item())
+            _next_state, _step_reward, done, info = env.step(gelu_action_idx)
 
-        gelu_action_idx = int(gelu_action.item())
-        next_state, reward, done, info = env.step(gelu_action_idx)
-        logprob_tensors.append(logprob.detach().reshape(()))
-        value_tensors.append(value.detach().reshape(()))
-        gelu_prob_tensors.append(gelu_probs.detach())
+            logprob_tensors.append(logprob.detach().reshape(()))
+            value_tensors.append(value.detach().reshape(()))
+            logits_tensors.append(logits.detach())
 
-        rollout.cont_features.append(cont_feat_record)
-        rollout.layer_indices.append(layer_idx)
-        rollout.prev_g_actions.append(prev_g_idx)
-        rollout.actions_g.append(gelu_action_idx)
-        rollout.rewards.append(float(reward))
-        rollout.dones.append(float(done))
-        rollout.gelu_masks.append(gelu_mask_np)
-        rollout.step_infos.append({
-            "episode_id": -1,
-            "layer_index": info["layer_index"],
-            "state_vector": state.tolist(),
-            "gelu_action_index": gelu_action_idx,
-            "gelu_action_degree": int(stage1_config.GELU_MAP[gelu_action_idx]),
-            "step_reward": float(reward),
-            "done": bool(done),
-            "logprob": None,
-            "curr_gelu_degree": info["curr_gelu_degree"],
-            "curr_softmax_degree": info["curr_softmax_degree"],
-            "gelu_prob_dist": None,
-            "critic_value": None,
-            "accumulated_cost": info["accumulated_cost"],
-            "gelu_config": info["gelu_config"],
-            "softmax_config": info["softmax_config"],
-            "current_lr": None,
-            "current_entropy_coef": None,
-        })
+            cont_features.append(cont_feat_record)
+            layer_indices.append(int(step))
+            prev_g_actions.append(int(prev_g_idx))
+            actions_g.append(gelu_action_idx)
+            dones.append(float(done))
 
-        prev_g_idx = gelu_action_idx
-
-        episode_reward += reward
-        state = next_state
+            prev_g_idx = gelu_action_idx
+            if done:
+                terminal_info = info
+    finally:
+        policy.train(was_training)
 
     logprob_values = _stage1_scalar_tensors_to_float_list(logprob_tensors)
     critic_values = _stage1_scalar_tensors_to_float_list(value_tensors)
-    gelu_prob_dists = _stage1_prob_tensors_to_nested_lists(gelu_prob_tensors)
-    rollout.logprobs.extend(logprob_values)
-    rollout.values.extend(critic_values)
-    for idx, step_info in enumerate(rollout.step_infos):
-        step_info["logprob"] = logprob_values[idx]
-        step_info["critic_value"] = critic_values[idx]
-        step_info["gelu_prob_dist"] = gelu_prob_dists[idx]
+    old_logits_list = _stage1_logits_tensors_to_numpy_list(logits_tensors)
+    layer_rewards = [
+        float(r)
+        for r in terminal_info.get("layer_rewards", [0.0] * total_layers)
+    ]
+    episode_reward = float(
+        terminal_info.get("episode_reward", sum(layer_rewards))
+    )
+    feasible = bool(terminal_info.get("feasible", env.last_episode_feasible))
 
-    rollout.episode_reward = float(episode_reward)
-    rollout.gelu_config = list(env.gelu_config)
-    rollout.softmax_config = list(env.softmax_config)
-    rollout.episode_cost = float(env.accumulated_cost)
-    if env.current_episode_metrics is not None:
-        rollout.episode_loss = float(env.current_episode_metrics["loss"])
-        rollout.episode_metric1 = float(env.current_episode_metrics["metric1"])
-        rollout.episode_metric2 = float(env.current_episode_metrics["metric2"])
-        rollout.final_config_metrics = {
-            "loss": float(env.current_episode_metrics["loss"]),
-            "metric1": float(env.current_episode_metrics["metric1"]),
-            "metric2": float(env.current_episode_metrics["metric2"]),
-            "cost": float(env.current_episode_metrics["cost"]),
+    metrics = env.current_episode_metrics
+    episode_loss = float(metrics["loss"]) if metrics is not None else 0.0
+    episode_metric1 = float(metrics["metric1"]) if metrics is not None else 0.0
+    episode_metric2 = float(metrics["metric2"]) if metrics is not None else 0.0
+    final_config_metrics = (
+        {
+            "loss": episode_loss,
+            "metric1": episode_metric1,
+            "metric2": episode_metric2,
+            "cost": float(metrics["cost"]),
         }
-    return rollout
+        if metrics is not None
+        else None
+    )
 
-def _build_stage1_parallel_runner(workflow, *, baseline_metrics, base_tot_c,
-                                  constraint_limits, eval_split_name,
-                                  proxy_prev_metrics):
-    """Construct the Stage-1 multi-GPU rollout runner once at training start.
+    return EpisodeRollout(
+        cont_features=cont_features,
+        layer_indices=layer_indices,
+        prev_g_actions=prev_g_actions,
+        actions_g=actions_g,
+        logprobs=logprob_values,
+        old_logits=old_logits_list,
+        rewards=layer_rewards,
+        values=critic_values,
+        dones=dones,
+        episode_reward=episode_reward,
+        episode_loss=episode_loss,
+        episode_metric1=episode_metric1,
+        episode_metric2=episode_metric2,
+        episode_cost=float(env.accumulated_cost),
+        feasible=feasible,
+        gelu_config=list(env.gelu_config),
+        softmax_config=list(env.softmax_config),
+        final_config_metrics=final_config_metrics,
+    )
 
-    Returns ``None`` only when ``workflow.stage1_rl_devices`` is empty (then the
-    the single-GPU central loop runs). Pass an explicit device list — even
-    a single id like ``0`` — to take the global-seeded rollout path, which
-    produces identical results for any GPU count (1, 4, 5, ...).
 
-    Arguments mirror the per-worker env setup the single-GPU path does
-    inline in ``on_evaluate`` (baseline_metrics, base_tot_c, constraint
-    limits, proxy prev metrics for the differential reward chain).
-    """
+def _stage1_collect_episode_in_worker(workflow, *, worker, episode_seed):
+    """Run one Stage-1 episode on a multi-GPU worker via the shared collector."""
+    return collect_stage1_episode(
+        env=worker.env,
+        policy=worker.gtrxl_replica,
+        device=worker.device,
+        total_layers=workflow.total_layers,
+        episode_seed=episode_seed,
+    )
+
+
+def _build_stage1_parallel_runner(
+    workflow,
+    *,
+    baseline_metrics,
+    base_tot_c,
+    constraint_limits,
+    eval_split_name,
+):
+    """Construct the Stage-1 multi-GPU rollout runner once at training start."""
     from rfr.search.rl.stage1.parallel_runner import build_stage1_parallel_runner
     from rfr.search.runtime.device_utils import parse_device_ids
 
@@ -388,7 +406,8 @@ def _build_stage1_parallel_runner(workflow, *, baseline_metrics, base_tot_c,
     evaluator_self = workflow
 
     def env_factory(model, handler, device, eval_wrapper):
-        env = TransformerOptEnv(
+        del model, handler, device
+        return TransformerOptEnv(
             total_layers,
             base_tot_c,
             baseline_metrics,
@@ -396,11 +415,11 @@ def _build_stage1_parallel_runner(workflow, *, baseline_metrics, base_tot_c,
             constraint_limits=dict(constraint_limits),
             num_metrics=num_metrics,
         )
-        env.prev_episode_metrics = dict(proxy_prev_metrics)
-        return env
 
     def collect_episode(*, worker, episode_seed):
-        return _stage1_collect_episode_in_worker(evaluator_self, worker=worker,
+        return _stage1_collect_episode_in_worker(
+            evaluator_self,
+            worker=worker,
             episode_seed=episode_seed,
         )
 
