@@ -184,6 +184,9 @@ class SearchWorkflow(TrainerCallback):
                   wandb_project="",
                   wandb_run_name="",
                   wandb_mode="",
+                  swanlab_project="",
+                  swanlab_run_name="",
+                  swanlab_mode="",
                   glue_data_protocol=None):
         """Construct the shared Stage-1, Stage-2, and final-eval pipeline."""
 
@@ -399,6 +402,9 @@ class SearchWorkflow(TrainerCallback):
         self.wandb_project = str(wandb_project or "").strip()
         self.wandb_run_name = str(wandb_run_name or "").strip()
         self.wandb_mode = str(wandb_mode or "").strip()
+        self.swanlab_project = str(swanlab_project or "").strip()
+        self.swanlab_run_name = str(swanlab_run_name or "").strip()
+        self.swanlab_mode = str(swanlab_mode or "").strip()
 
         self.return_normalizer = RunningMeanStd()
 

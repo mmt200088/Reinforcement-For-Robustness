@@ -534,6 +534,9 @@ def run(
         wandb_project: str = "",
         wandb_run_name: str = "",
         wandb_mode: str = "",
+        swanlab_project: str = "",
+        swanlab_run_name: str = "",
+        swanlab_mode: str = "",
 ):
     data_path = validate_dataset(data_path)
     model_family = resolve_model_family(base_model)
@@ -858,6 +861,9 @@ def run(
         wandb_project=wandb_project,
         wandb_run_name=wandb_run_name,
         wandb_mode=wandb_mode,
+        swanlab_project=swanlab_project,
+        swanlab_run_name=swanlab_run_name,
+        swanlab_mode=swanlab_mode,
     )
 
     trainer = transformers.Trainer(

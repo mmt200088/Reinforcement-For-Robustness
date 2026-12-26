@@ -41,6 +41,7 @@ from rfr.search.rl.stage1.policy import GTrXLStrategyNetwork
 from rfr.search.rl.stage1.rollout import RecurrentRolloutBuffer
 from rfr.search.rl.stage1.env import TransformerOptEnv
 from rfr.search.rl.stage1.wandb_logger import Stage1WandbLogger
+from rfr.search.rl.stage1.swanlab_logger import Stage1SwanLabLogger
 from rfr.search.common.run_artifacts import update_persistent_metadata_stage
 
 def run_stage1(workflow):
@@ -534,31 +535,40 @@ def run_stage1(workflow):
             f"  [data-points] Stage-1 structured RL data → {stage1_data_writer.run_dir}"
         )
 
+        _stage1_tracker_config = {
+            "stage": "stage1",
+            "model_type": _stage1_model_type,
+            "dataset": str(workflow.data_path),
+            "total_layers": int(workflow.total_layers),
+            "episodes": int(workflow.stage1_rl_episode_limit),
+            "ppo_update_interval": int(stage1_config.PPO_UPDATE_INTERVAL),
+            "lr": float(workflow.stage1_ppo_lr_initial),
+            "optimizer": "AdamW",
+            "adam_eps": float(stage1_config.PPO_ADAM_EPS),
+            "weight_decay": float(stage1_config.PPO_WEIGHT_DECAY),
+            "gamma": float(stage1_config.PPO_GAMMA),
+            "gae_lambda": float(stage1_config.PPO_LAMBDA),
+            "entropy_start": float(stage1_config.PPO_ENTROPY_START),
+            "entropy_end": float(stage1_config.PPO_ENTROPY_END),
+            "kl_target": float(stage1_config.GTRXL_KL_TARGET),
+            "accuracy_tolerance": float(workflow.error_threshold),
+            "random_seed": int(getattr(workflow, "random_seed", 42)),
+        }
         wandb_logger = Stage1WandbLogger(
             project=str(getattr(workflow, "wandb_project", "") or ""),
             run_name=str(getattr(workflow, "wandb_run_name", "") or ""),
             mode=str(getattr(workflow, "wandb_mode", "") or ""),
             run_id=_stage1_run_id,
             run_dir=os.path.dirname(workflow.stage1_step_info_file),
-            config={
-                "stage": "stage1",
-                "model_type": _stage1_model_type,
-                "dataset": str(workflow.data_path),
-                "total_layers": int(workflow.total_layers),
-                "episodes": int(workflow.stage1_rl_episode_limit),
-                "ppo_update_interval": int(stage1_config.PPO_UPDATE_INTERVAL),
-                "lr": float(workflow.stage1_ppo_lr_initial),
-                "optimizer": "AdamW",
-                "adam_eps": float(stage1_config.PPO_ADAM_EPS),
-                "weight_decay": float(stage1_config.PPO_WEIGHT_DECAY),
-                "gamma": float(stage1_config.PPO_GAMMA),
-                "gae_lambda": float(stage1_config.PPO_LAMBDA),
-                "entropy_start": float(stage1_config.PPO_ENTROPY_START),
-                "entropy_end": float(stage1_config.PPO_ENTROPY_END),
-                "kl_target": float(stage1_config.GTRXL_KL_TARGET),
-                "accuracy_tolerance": float(workflow.error_threshold),
-                "random_seed": int(getattr(workflow, "random_seed", 42)),
-            },
+            config=_stage1_tracker_config,
+            log_fn=workflow.log,
+        )
+        swanlab_logger = Stage1SwanLabLogger(
+            project=str(getattr(workflow, "swanlab_project", "") or ""),
+            run_name=str(getattr(workflow, "swanlab_run_name", "") or ""),
+            mode=str(getattr(workflow, "swanlab_mode", "") or ""),
+            run_dir=os.path.dirname(workflow.stage1_step_info_file),
+            config=_stage1_tracker_config,
             log_fn=workflow.log,
         )
 
@@ -1027,37 +1037,36 @@ def run_stage1(workflow):
                     "buffer_episodes": int(stage1_config.PPO_UPDATE_INTERVAL),
                     "parallel": _stage1_parallel_update_payload,
                 })
-                wandb_logger.log(
-                    {
-                        "stage1/episode": int(episode + 1),
-                        "stage1/update": int(gtrxl_ppo_update_count),
-                        "stage1/avg_reward": avg_reward,
-                        "stage1/avg_loss": avg_loss,
-                        "stage1/avg_metric1": avg_m1,
-                        "stage1/avg_metric2": avg_m2,
-                        "stage1/window_feasible_rate": window_feasible_rate,
-                        "stage1/best_reward": float(best_reward),
-                        "stage1/best_cost": (
-                            float(best_cost) if math.isfinite(best_cost) else None
-                        ),
-                        "stage1/best_feasible": bool(
-                            best_config.get("feasible", False)
-                            if best_config is not None else False
-                        ),
-                        "stage1/policy_loss": float(policy_loss),
-                        "stage1/value_loss": float(value_loss),
-                        "stage1/entropy": float(entropy),
-                        "stage1/exact_kl": float(update_metrics["exact_kl"]),
-                        "stage1/kl_early_stop": int(bool(update_metrics["kl_early_stop"])),
-                        "stage1/clip_fraction": float(update_metrics["clip_fraction"]),
-                        "stage1/explained_variance": float(update_metrics["explained_variance"]),
-                        "stage1/lr": float(optimizer.param_groups[0]["lr"]),
-                        "stage1/entropy_coef": float(current_entropy),
-                        "stage1/cache_hit_rate": _cache_hit_rate,
-                        "stage1/ppo_update_seconds": float(_stage1_ppo_update_seconds),
-                    },
-                    step=int(episode + 1),
-                )
+                _stage1_tracker_metrics = {
+                    "stage1/episode": int(episode + 1),
+                    "stage1/update": int(gtrxl_ppo_update_count),
+                    "stage1/avg_reward": avg_reward,
+                    "stage1/avg_loss": avg_loss,
+                    "stage1/avg_metric1": avg_m1,
+                    "stage1/avg_metric2": avg_m2,
+                    "stage1/window_feasible_rate": window_feasible_rate,
+                    "stage1/best_reward": float(best_reward),
+                    "stage1/best_cost": (
+                        float(best_cost) if math.isfinite(best_cost) else None
+                    ),
+                    "stage1/best_feasible": bool(
+                        best_config.get("feasible", False)
+                        if best_config is not None else False
+                    ),
+                    "stage1/policy_loss": float(policy_loss),
+                    "stage1/value_loss": float(value_loss),
+                    "stage1/entropy": float(entropy),
+                    "stage1/exact_kl": float(update_metrics["exact_kl"]),
+                    "stage1/kl_early_stop": int(bool(update_metrics["kl_early_stop"])),
+                    "stage1/clip_fraction": float(update_metrics["clip_fraction"]),
+                    "stage1/explained_variance": float(update_metrics["explained_variance"]),
+                    "stage1/lr": float(optimizer.param_groups[0]["lr"]),
+                    "stage1/entropy_coef": float(current_entropy),
+                    "stage1/cache_hit_rate": _cache_hit_rate,
+                    "stage1/ppo_update_seconds": float(_stage1_ppo_update_seconds),
+                }
+                wandb_logger.log(_stage1_tracker_metrics, step=int(episode + 1))
+                swanlab_logger.log(_stage1_tracker_metrics, step=int(episode + 1))
                 _log_rounded_box(
                     workflow.log,
                     [
@@ -1239,14 +1248,16 @@ def run_stage1(workflow):
                     "best_config": best_config,
                 })
                 stage1_data_writer.close()
-                wandb_logger.finish({
+                _stop_tracker_summary = {
                     "status": "stopped",
                     "completed_episodes": int(episode + 1),
                     "best_reward": float(best_reward),
                     "best_cost": (
                         float(best_cost) if math.isfinite(best_cost) else None
                     ),
-                })
+                }
+                wandb_logger.finish(_stop_tracker_summary)
+                swanlab_logger.finish(_stop_tracker_summary)
                 if workflow.run_output_dir:
                     update_persistent_metadata_stage(
                         workflow.run_output_dir, "stage1_search", "in_progress",
@@ -1264,18 +1275,21 @@ def run_stage1(workflow):
                 uninstall_graceful_stop_handler()
                 raise SystemExit(0)
         finally:
+            _final_tracker_summary = {
+                "completed_episodes": int(stage1_completed_episodes),
+                "best_reward": float(best_reward),
+                "best_cost": (
+                    float(best_cost) if math.isfinite(best_cost) else None
+                ),
+                "best_feasible": bool(
+                    best_config.get("feasible", False)
+                    if best_config is not None else False
+                ),
+            }
             if wandb_logger.enabled:
-                wandb_logger.finish({
-                    "completed_episodes": int(stage1_completed_episodes),
-                    "best_reward": float(best_reward),
-                    "best_cost": (
-                        float(best_cost) if math.isfinite(best_cost) else None
-                    ),
-                    "best_feasible": bool(
-                        best_config.get("feasible", False)
-                        if best_config is not None else False
-                    ),
-                })
+                wandb_logger.finish(_final_tracker_summary)
+            if swanlab_logger.enabled:
+                swanlab_logger.finish(_final_tracker_summary)
 
         if stage1_warnings:
             _write_warning_report(stage1_warning_file, stage1_warnings, stage_label="阶段1（Stage-1 RL）")

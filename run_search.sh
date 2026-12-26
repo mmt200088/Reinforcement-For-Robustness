@@ -43,6 +43,9 @@ Stage 1 PPO:
   --wandb-project NAME
   --wandb-run-name NAME
   --wandb-mode online|offline|disabled
+  --swanlab-project NAME
+  --swanlab-run-name NAME
+  --swanlab-mode local|online|cloud|offline|disabled
 
 Stage 2 layerwise PPO:
   --stage2-search-episodes N
@@ -222,6 +225,9 @@ STAGE1_RL_DEVICES=""
 WANDB_PROJECT_ARG=""
 WANDB_RUN_NAME_ARG=""
 WANDB_MODE_ARG=""
+SWANLAB_PROJECT_ARG=""
+SWANLAB_RUN_NAME_ARG=""
+SWANLAB_MODE_ARG=""
 
 STAGE2_EPISODES="150000"
 STAGE2_LR="5e-5"
@@ -293,6 +299,9 @@ while [ "$#" -gt 0 ]; do
     --wandb-project) require_value "$@"; WANDB_PROJECT_ARG="$2"; shift 2 ;;
     --wandb-run-name) require_value "$@"; WANDB_RUN_NAME_ARG="$2"; shift 2 ;;
     --wandb-mode) require_value "$@"; WANDB_MODE_ARG="$2"; shift 2 ;;
+    --swanlab-project) require_value "$@"; SWANLAB_PROJECT_ARG="$2"; shift 2 ;;
+    --swanlab-run-name) require_value "$@"; SWANLAB_RUN_NAME_ARG="$2"; shift 2 ;;
+    --swanlab-mode) require_value "$@"; SWANLAB_MODE_ARG="$2"; shift 2 ;;
     --stage2-search-episodes) require_value "$@"; STAGE2_EPISODES="$2"; shift 2 ;;
     --stage2-search-lr) require_value "$@"; STAGE2_LR="$2"; shift 2 ;;
     --stage2-rollout-size) require_value "$@"; STAGE2_ROLLOUT_SIZE="$2"; shift 2 ;;
@@ -559,6 +568,15 @@ if [ -n "$WANDB_RUN_NAME_ARG" ]; then
 fi
 if [ -n "$WANDB_MODE_ARG" ]; then
   CMD+=(--wandb_mode "$WANDB_MODE_ARG")
+fi
+if [ -n "$SWANLAB_PROJECT_ARG" ]; then
+  CMD+=(--swanlab_project "$SWANLAB_PROJECT_ARG")
+fi
+if [ -n "$SWANLAB_RUN_NAME_ARG" ]; then
+  CMD+=(--swanlab_run_name "$SWANLAB_RUN_NAME_ARG")
+fi
+if [ -n "$SWANLAB_MODE_ARG" ]; then
+  CMD+=(--swanlab_mode "$SWANLAB_MODE_ARG")
 fi
 LAUNCH_CMD=("${CMD[@]}")
 if [ "$ALGORITHM" = "rl" ] && [ "$ELASTIC_GPU_MODE" = "auto" ]; then
