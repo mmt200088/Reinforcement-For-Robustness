@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import tempfile
 from typing import Any, Mapping, Optional
 
 
@@ -41,7 +43,9 @@ class Stage1SwanLabLogger:
         self._log = log_fn or (lambda _msg: None)
         self._run = None
         self.enabled = False
+        self.mode: str = "disabled"
         self.log_dir: Optional[str] = None
+        self._temp_log_dir: Optional[str] = None
 
         resolved_project = str(
             project or os.environ.get("SWANLAB_PROJECT", "")
@@ -80,7 +84,13 @@ class Stage1SwanLabLogger:
             init_kwargs["name"] = resolved_name
         if resolved_mode == "online":
             init_kwargs["on_online_error"] = "offline"
-        if run_dir:
+            # In cloud mode, buffer in a temporary directory and remove it on finish()
+            # so cloud runs do not leave local swanlog files accumulating on disk.
+            temp_dir = tempfile.mkdtemp(prefix="rfr_swanlab_cloud_")
+            init_kwargs["log_dir"] = temp_dir
+            self._temp_log_dir = temp_dir
+            self.log_dir = temp_dir
+        elif run_dir:
             swanlog_dir = os.path.join(str(run_dir), "swanlog")
             os.makedirs(swanlog_dir, exist_ok=True)
             init_kwargs["log_dir"] = swanlog_dir
@@ -89,16 +99,25 @@ class Stage1SwanLabLogger:
         try:
             self._run = swanlab.init(**init_kwargs)
             self.enabled = self._run is not None
+            self.mode = resolved_mode if self.enabled else "disabled"
             if self.enabled:
                 self._log(
                     f"  [SwanLab] 已启用日志上报: project={resolved_project}"
                     + (f", name={resolved_name}" if resolved_name else "")
                     + f", mode={resolved_mode}"
-                    + (f", log_dir={self.log_dir}" if self.log_dir else "")
+                    + (
+                        " (云端同步，结束后自动清理临时缓存)"
+                        if self._temp_log_dir is not None
+                        else (f", log_dir={self.log_dir}" if self.log_dir else "")
+                    )
                 )
         except Exception as exc:
             self._run = None
             self.enabled = False
+            if self._temp_log_dir is not None:
+                shutil.rmtree(self._temp_log_dir, ignore_errors=True)
+                self._temp_log_dir = None
+                self.log_dir = None
             self._log(
                 f"[SwanLab][警告] swanlab.init 失败 ({type(exc).__name__}: {exc})，"
                 "自动降级为仅本地日志记录。"
@@ -130,11 +149,17 @@ class Stage1SwanLabLogger:
     def finish(self, summary: Optional[Mapping[str, Any]] = None) -> None:
         if not self.enabled or self._run is None:
             return
+        finish_ok = False
         try:
             _ = summary
             self._run.finish()
+            finish_ok = True
         except Exception as exc:
             self._log(f"[SwanLab][警告] swanlab.finish 异常: {exc}")
         finally:
             self._run = None
             self.enabled = False
+            if finish_ok and self._temp_log_dir is not None:
+                shutil.rmtree(self._temp_log_dir, ignore_errors=True)
+                self._temp_log_dir = None
+                self.log_dir = None
