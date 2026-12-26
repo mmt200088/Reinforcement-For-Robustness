@@ -15,6 +15,14 @@ from rfr.search.rl.stage1.rollout import (
 )
 
 
+def _resolve_runtime_device(device):
+    """Normalize unindexed ``cuda`` devices to the active CUDA device index."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
 def compute_gae_batch(
     workflow,
     rewards,
@@ -57,6 +65,7 @@ def ppo_update_gtrxl(
         entropy_coef = workflow.get_current_entropy_coef()
     entropy_coef = float(entropy_coef)
 
+    device = _resolve_runtime_device(device)
     _u_seed = (
         int(getattr(workflow, "random_seed", 42))
         ^ (int(ppo_update_step) * 2654435761)
@@ -243,7 +252,7 @@ def collect_stage1_episode(
     """Collect one complete Stage-1 episode (shared by single-GPU and multi-GPU paths)."""
     from rfr.search.rl.stage1.parallel_runner import EpisodeRollout
 
-    device = torch.device(device)
+    device = _resolve_runtime_device(device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
 
