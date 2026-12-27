@@ -12,7 +12,7 @@ from rfr.preparation.data.protocol import PROTOCOL_SCHEMA, validate_dataset_prot
 
 
 STAGE1_CHECKPOINT_FILENAME = "stage1_rl_checkpoint.pt"
-STAGE1_CHECKPOINT_VERSION = 3
+STAGE1_CHECKPOINT_VERSION = 4
 
 
 def _serialize_numpy(obj):
@@ -142,6 +142,7 @@ def save_stage1_rl_checkpoint(
     structured_run_id=None,
     structured_jsonl_sizes=None,
     cuda_rng_role_registry=None,
+    episode_output_kls=None,
 ):
     """Save a complete Stage-1 RL training checkpoint."""
     if not str(dataset_protocol_hash or ""):
@@ -166,6 +167,7 @@ def save_stage1_rl_checkpoint(
         "episode_losses": list(episode_losses),
         "episode_metric1s": list(episode_metric1s),
         "episode_metric2s": list(episode_metric2s),
+        "episode_output_kls": list(episode_output_kls or ()),
         "episode_entropies": list(episode_entropies),
         "best_reward": best_reward,
         "best_cost": best_cost,
@@ -218,7 +220,7 @@ def load_stage1_rl_checkpoint(
     if ckpt_version != STAGE1_CHECKPOINT_VERSION:
         raise RuntimeError(
             f"Stage-1 checkpoint version {ckpt_version} is incompatible with "
-            f"current version {STAGE1_CHECKPOINT_VERSION} (clean 3-action GTrXL + AdamW); "
+            f"current version {STAGE1_CHECKPOINT_VERSION} (temperature-KL fidelity Stage-1 RL); "
             "please start with --fresh."
         )
     validate_dataset_protocol_binding(

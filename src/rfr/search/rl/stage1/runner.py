@@ -62,6 +62,32 @@ def run_stage1(workflow):
     num_metrics = workflow.get_num_metrics()
     base_loss = base_p = base_s = None
     reward_reference_split = workflow.get_reward_reference_split_name()
+    is_ppo_stage1 = (
+        not workflow.skip_stage1_rl
+        and workflow.blb_v3_search_backend == "ppo"
+    )
+    stage1_calib_split = (
+        workflow.get_stage1_calib_split_name()
+        if hasattr(workflow, "get_stage1_calib_split_name")
+        else reward_reference_split
+    )
+    stage1_kl_temperature = float(
+        getattr(workflow, "stage1_kl_temperature", stage1_config.STAGE1_KL_TEMPERATURE)
+    )
+    stage1_prob_tolerance = float(
+        getattr(workflow, "stage1_prob_tolerance", stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE)
+    )
+    stage1_kl_threshold = float(
+        getattr(
+            workflow,
+            "stage1_kl_threshold",
+            stage1_config.pinsker_kl_threshold(stage1_prob_tolerance),
+        )
+    )
+    stage1_kl_threshold_mode = str(
+        getattr(workflow, "stage1_kl_threshold_mode", "pinsker")
+    )
+    all4_ref_kl = None
 
     if workflow.skip_stage1_rl:
         workflow.log("\n--- 阶段1（Phase 1）: 已跳过（SKIPPED）（--skip-stage1-rl） ---")
@@ -69,6 +95,86 @@ def run_stage1(workflow):
         if workflow.run_output_dir:
             update_persistent_metadata_stage(
                 workflow.run_output_dir, "stage1_search", "skipped")
+
+    elif is_ppo_stage1:
+        calib_dataset = (
+            getattr(workflow, "dataset_splits", {}).get(stage1_calib_split)
+            if isinstance(getattr(workflow, "dataset_splits", None), Mapping)
+            else None
+        )
+        calib_count = len(calib_dataset) if calib_dataset is not None else int(
+            getattr(workflow, "stage1_calib_size", stage1_config.STAGE1_CALIB_SIZE)
+        )
+        workflow.log(
+            f"\n--- 阶段1（Phase 1）: 建立明文温度-KL参考基线 "
+            f"(Establishing Plaintext Reference on {stage1_calib_split}, N={calib_count}) ---"
+        )
+        try:
+            from rfr.search.runtime.probe_runner import (
+                enable_cuda_reward_probe_fast_math,
+            )
+            enable_cuda_reward_probe_fast_math()
+            if torch.cuda.is_available():
+                workflow.log(
+                    "  [stage1-eval] TF32 fast matmul enabled"
+                    "（与 Stage-2 reward probe 同一设置）"
+                )
+        except Exception as _tf32_exc:
+            workflow.log(f"  [stage1-eval] TF32 enable skipped: {_tf32_exc!r}")
+
+        base_loss_val, base_p_val, base_s_val, base_time_val = (
+            workflow.prepare_stage1_kl_reference(
+                split_name=stage1_calib_split,
+                temperature=stage1_kl_temperature,
+            )
+        )
+        workflow.log(
+            f"明文参考指标（Plaintext Reference on {stage1_calib_split}, N={calib_count}，仅作观测，不用于可行性判定）："
+        )
+        workflow.log(f"  {workflow._fmt_metrics(base_loss_val, base_p_val, base_s_val)}")
+        workflow.log("  参考配置（Reference config）: 原始明文 GELU/Softmax（未安装多项式替换）")
+        workflow.log(
+            f"  成本参考（Cost reference）: GELU=4 / Softmax=6, "
+            f"仿真成本（Sim Cost）={base_tot_c:.2f} "
+            f"(GELU成本G={base_g_c:.2f}, Softmax成本S={base_s_c:.2f})"
+        )
+
+        base_loss = base_loss_val
+        base_p = base_p_val
+        base_s = base_s_val
+        limit_loss = float(base_loss)
+        limit_p = float(base_p)
+        limit_s = float(base_s)
+
+        _pinsker_delta = stage1_config.pinsker_prob_bound(stage1_kl_threshold)
+        workflow.log(
+            f"可行性约束（Output Temperature-KL Fidelity Constraint on {stage1_calib_split}）："
+        )
+        workflow.log(
+            f"  KL(T={stage1_kl_temperature:g}) <= {stage1_kl_threshold:.6f} "
+            f"(mode={stage1_kl_threshold_mode}, Pinsker 平均概率偏差上界 delta <= {_pinsker_delta * 100:.2f}%)"
+        )
+        try:
+            _a4_l, _a4_m1, _a4_m2, _, _a4_kl = workflow.stage1_evaluate_fidelity(
+                cost_ref_gelu,
+                cost_ref_softmax,
+                split=stage1_calib_split,
+                temperature=stage1_kl_temperature,
+            )
+            all4_ref_kl = float(_a4_kl)
+            workflow.log(
+                f"  [参考锚点] 全4阶 GELU=[4]*{workflow.total_layers} / Softmax=[6]*{workflow.total_layers}: "
+                f"KL(T={stage1_kl_temperature:g})={all4_ref_kl:.6f} "
+                f"(Pinsker上界={stage1_config.pinsker_prob_bound(all4_ref_kl) * 100:.2f}%, "
+                f"feasible={all4_ref_kl <= stage1_kl_threshold})"
+            )
+            if all4_ref_kl > stage1_kl_threshold:
+                workflow.log(
+                    f"  ⚠ 警告: 全4阶参考配置 KL={all4_ref_kl:.6f} 已高于阈值 {stage1_kl_threshold:.6f}，"
+                    "建议适当放宽 --stage1-prob-tolerance 或 --stage1-kl-threshold。"
+                )
+        except Exception as _a4_exc:
+            workflow.log(f"  [参考锚点] 全4阶 KL 预检跳过: {_a4_exc!r}")
 
     else:
 
@@ -129,12 +235,14 @@ def run_stage1(workflow):
     episode_losses = []
     episode_metric1s = []
     episode_metric2s = []
+    episode_output_kls = []
     episode_entropies = []
     best_config = None
     search_best_config = None
     global_best_config = None
     best_reward = float("-inf")
     best_cost = float("inf")
+    best_output_kl = float("inf")
     stage1_completed_episodes = 0
     stage1_comparator_result = None
 
@@ -408,34 +516,36 @@ def run_stage1(workflow):
         baseline_metrics = (base_loss, base_p, base_s)
 
         class RLEvaluatorWrapper:
-            def __init__(wrapper_self, evaluator, split_name):
+            def __init__(wrapper_self, evaluator, split_name, temperature):
                 wrapper_self.evaluator = evaluator
                 wrapper_self.split_name = split_name
+                wrapper_self.temperature = float(temperature)
 
             def evaluate_model(wrapper_self, gelu_arr, softmax_arr):
-                return wrapper_self.evaluator.stage1_evaluate(
+                return wrapper_self.evaluator.stage1_evaluate_fidelity(
                     gelu_arr,
                     softmax_arr,
                     split=wrapper_self.split_name,
+                    temperature=wrapper_self.temperature,
                 )
 
-        online_reward_split = workflow.get_online_reward_split_name()
+        online_reward_split = stage1_calib_split
         workflow.log(
-            f"[信息] 使用 {online_reward_split} 进行在线奖励计算 "
-            f"（约束保持在 {reward_reference_split} 上）"
+            f"[信息] 使用无标签校准集 {online_reward_split} 进行温度-KL 保真度在线评估 "
+            f"(T={stage1_kl_temperature:g}, KL <= {stage1_kl_threshold:.6f})"
         )
-        rl_evaluator = RLEvaluatorWrapper(workflow, online_reward_split)
+        rl_evaluator = RLEvaluatorWrapper(
+            workflow, online_reward_split, stage1_kl_temperature
+        )
 
         env = TransformerOptEnv(
             workflow.total_layers,
             base_tot_c,
             baseline_metrics,
             rl_evaluator,
-            constraint_limits={
-                "loss": float(limit_loss),
-                "metric1": float(limit_p),
-                "metric2": float(limit_s),
-            },
+            kl_threshold=stage1_kl_threshold,
+            kl_temperature=stage1_kl_temperature,
+            prob_tolerance=stage1_prob_tolerance,
             num_metrics=workflow.get_num_metrics(),
         )
 
@@ -504,11 +614,14 @@ def run_stage1(workflow):
                 "softmax": np.asarray(base_softmax, dtype=int).tolist(),
             },
             "constraints": {
-                "loss_max": float(limit_loss),
-                "metric1_min": float(limit_p),
-                "metric2_min": float(limit_s),
-                "stage1_accuracy_tolerance": float(workflow.error_threshold),
-                "stage1_metric_tolerance": float(workflow.correlation_drop_ratio),
+                "mode": "output_temperature_kl",
+                "calib_split": str(online_reward_split),
+                "calib_size": int(getattr(workflow, "stage1_calib_size", stage1_config.STAGE1_CALIB_SIZE)),
+                "kl_temperature": float(stage1_kl_temperature),
+                "prob_deviation_tolerance": float(stage1_prob_tolerance),
+                "kl_threshold": float(stage1_kl_threshold),
+                "kl_threshold_mode": str(stage1_kl_threshold_mode),
+                "all_deg4_reference_kl": all4_ref_kl,
             },
             "cost_reference": {
                 "gelu": np.asarray(cost_ref_gelu, dtype=int).tolist(),
@@ -551,7 +664,11 @@ def run_stage1(workflow):
             "entropy_start": float(stage1_config.PPO_ENTROPY_START),
             "entropy_end": float(stage1_config.PPO_ENTROPY_END),
             "kl_target": float(stage1_config.GTRXL_KL_TARGET),
-            "accuracy_tolerance": float(workflow.error_threshold),
+            "calib_split": str(online_reward_split),
+            "calib_size": int(getattr(workflow, "stage1_calib_size", stage1_config.STAGE1_CALIB_SIZE)),
+            "kl_temperature": float(stage1_kl_temperature),
+            "prob_tolerance": float(stage1_prob_tolerance),
+            "output_kl_threshold": float(stage1_kl_threshold),
             "random_seed": int(getattr(workflow, "random_seed", 42)),
         }
         wandb_logger = Stage1WandbLogger(
@@ -576,11 +693,9 @@ def run_stage1(workflow):
             workflow,
             baseline_metrics=baseline_metrics,
             base_tot_c=base_tot_c,
-            constraint_limits={
-                "loss": float(limit_loss),
-                "metric1": float(limit_p),
-                "metric2": float(limit_s),
-            },
+            kl_threshold=stage1_kl_threshold,
+            kl_temperature=stage1_kl_temperature,
+            prob_tolerance=stage1_prob_tolerance,
             eval_split_name=online_reward_split,
         )
         if _stage1_parallel_runner is not None:
@@ -675,10 +790,13 @@ def run_stage1(workflow):
             episode_losses = list(ckpt["episode_losses"])
             episode_metric1s = list(ckpt["episode_metric1s"])
             episode_metric2s = list(ckpt["episode_metric2s"])
+            episode_output_kls = list(ckpt.get("episode_output_kls", []))
             episode_entropies = list(ckpt["episode_entropies"])
             best_reward = float(ckpt["best_reward"])
             best_cost = float(ckpt["best_cost"])
             best_config = ckpt.get("best_config")
+            if isinstance(best_config, Mapping) and isinstance(best_config.get("evaluation"), Mapping):
+                best_output_kl = float(best_config["evaluation"].get("output_kl", float("inf")))
             search_best_config = None
             global_best_config = None
             window_best_reward = float(ckpt.get("window_best_reward", float('-inf')))
@@ -758,7 +876,7 @@ def run_stage1(workflow):
                         f"{_stage1_parallel_runner.num_workers} workers"
                     )
                     _shared_eval_cache = getattr(
-                        workflow, "_stage1_worker_eval_cache", None
+                        workflow, "_stage1_worker_fidelity_cache", None
                     )
                     if _shared_eval_cache is not None:
                         workflow.log(
@@ -791,23 +909,28 @@ def run_stage1(workflow):
                     "loss": base_loss,
                     "metric1": base_p,
                     "metric2": base_s,
+                    "output_kl": float(getattr(rollout, "episode_output_kl", 0.0)),
+                    "pinsker_bound": stage1_config.pinsker_prob_bound(
+                        float(getattr(rollout, "episode_output_kl", 0.0))
+                    ),
                     "cost": float(rollout.episode_cost),
                 }
+            )
+            _episode_output_kl = float(
+                _episode_metrics.get("output_kl", getattr(rollout, "episode_output_kl", 0.0))
+            )
+            _episode_pinsker_bound = float(
+                _episode_metrics.get(
+                    "pinsker_bound",
+                    stage1_config.pinsker_prob_bound(_episode_output_kl),
+                )
             )
             episode_losses.append(float(_episode_metrics["loss"]))
             episode_metric1s.append(float(_episode_metrics["metric1"]))
             episode_metric2s.append(float(_episode_metrics["metric2"]))
+            episode_output_kls.append(_episode_output_kl)
 
-            _episode_feasible = bool(
-                workflow._candidate_meets_constraints(
-                    float(_episode_metrics["loss"]),
-                    float(_episode_metrics["metric1"]),
-                    float(_episode_metrics["metric2"]),
-                    float(limit_loss),
-                    float(limit_p),
-                    float(limit_s),
-                )
-            )
+            _episode_feasible = bool(rollout.feasible)
             window_episode_count += 1
             if _episode_feasible:
                 window_feasible_count += 1
@@ -823,6 +946,10 @@ def run_stage1(workflow):
                     'loss': float(_episode_metrics["loss"]),
                     'metric1': float(_episode_metrics["metric1"]),
                     'metric2': float(_episode_metrics["metric2"]),
+                    'output_kl': _episode_output_kl,
+                    'pinsker_bound': _episode_pinsker_bound,
+                    'kl_temperature': float(stage1_kl_temperature),
+                    'kl_threshold': float(stage1_kl_threshold),
                     'cost': float(rollout.episode_cost),
                 },
                 'dataset_protocol_hash': workflow.dataset_protocol_hash,
@@ -853,7 +980,7 @@ def run_stage1(workflow):
                     _stage1_is_new_best = True
                 elif (
                     abs(float(rollout.episode_cost) - best_cost) <= 1e-8
-                    and episode_reward > best_reward
+                    and _episode_output_kl < best_output_kl - 1e-12
                 ):
                     _stage1_is_new_best = True
                 else:
@@ -865,11 +992,13 @@ def run_stage1(workflow):
             if _stage1_is_new_best:
                 best_reward = episode_reward
                 best_cost = float(rollout.episode_cost)
+                best_output_kl = _episode_output_kl
                 best_config = final_config.copy()
                 workflow.log(
                     f"  回合（Episode） {episode+1}: 新最优！（New Best!） "
-                    f"奖励（Reward）={episode_reward:.4f}, 成本（Cost）={float(rollout.episode_cost):.2f}, "
-                    f"可行（Feasible）={_episode_feasible}"
+                    f"奖励={episode_reward:.4f}, 成本={float(rollout.episode_cost):.2f}, "
+                    f"KL(T={stage1_kl_temperature:g})={_episode_output_kl:.6f} "
+                    f"(Pinsker<={_episode_pinsker_bound*100:.2f}%), 可行={_episode_feasible}"
                 )
                 workflow.log(f"    GELU配置: {rollout.gelu_config}")
                 workflow.log(f"    Softmax配置: {rollout.softmax_config}")
@@ -883,6 +1012,8 @@ def run_stage1(workflow):
                 "loss": float(_episode_metrics["loss"]),
                 "metric1": float(_episode_metrics["metric1"]),
                 "metric2": float(_episode_metrics["metric2"]),
+                "output_kl": float(_episode_output_kl),
+                "pinsker_bound": float(_episode_pinsker_bound),
                 "cost": float(rollout.episode_cost),
                 "feasible": bool(_episode_feasible),
                 "gelu": [int(x) for x in rollout.gelu_config],
@@ -892,6 +1023,9 @@ def run_stage1(workflow):
                 "is_new_best": _stage1_is_new_best,
                 "best_reward_so_far": float(best_reward),
                 "best_cost_so_far": float(best_cost),
+                "best_output_kl_so_far": (
+                    float(best_output_kl) if math.isfinite(best_output_kl) else None
+                ),
                 "best_gelu_so_far": (
                     np.asarray(best_config["gelu"], dtype=int).tolist()
                     if best_config is not None else None
@@ -1001,15 +1135,22 @@ def run_stage1(workflow):
                 avg_loss = float(np.mean(episode_losses[win_slice]))
                 avg_m1 = float(np.mean(episode_metric1s[win_slice]))
                 avg_m2 = float(np.mean(episode_metric2s[win_slice]))
+                avg_output_kl = (
+                    float(np.mean(episode_output_kls[win_slice]))
+                    if episode_output_kls else 0.0
+                )
+                avg_pinsker_bound = stage1_config.pinsker_prob_bound(avg_output_kl)
                 window_feasible_rate = float(window_feasible_count) / float(max(1, window_episode_count))
                 window_feasible_count = 0
                 window_episode_count = 0
 
                 _active_cache = (
-                    getattr(workflow, "_stage1_worker_eval_cache", None)
+                    getattr(workflow, "_stage1_worker_fidelity_cache", None)
                     if _stage1_parallel_runner is not None
-                    else getattr(workflow, "_eval_cache", None)
+                    else getattr(workflow, "_stage1_fidelity_cache", None)
                 )
+                if _active_cache is None:
+                    _active_cache = getattr(workflow, "_eval_cache", None)
                 _cache_hit_rate = None
                 if _active_cache is not None:
                     _hits = float(getattr(_active_cache, "hits", 0))
@@ -1029,11 +1170,16 @@ def run_stage1(workflow):
                     "explained_variance": float(update_metrics["explained_variance"]),
                     "n_epochs_ran": int(update_metrics["n_epochs_ran"]),
                     "avg_reward": avg_reward,
+                    "avg_output_kl": avg_output_kl,
+                    "avg_pinsker_bound": avg_pinsker_bound,
                     "window_feasible_rate": window_feasible_rate,
                     "current_lr": float(optimizer.param_groups[0]["lr"]),
                     "current_entropy_coef": float(current_entropy),
                     "best_reward_so_far": float(best_reward),
                     "best_cost_so_far": float(best_cost),
+                    "best_output_kl_so_far": (
+                        float(best_output_kl) if math.isfinite(best_output_kl) else None
+                    ),
                     "buffer_episodes": int(stage1_config.PPO_UPDATE_INTERVAL),
                     "parallel": _stage1_parallel_update_payload,
                 })
@@ -1041,6 +1187,9 @@ def run_stage1(workflow):
                     "stage1/episode": int(episode + 1),
                     "stage1/update": int(gtrxl_ppo_update_count),
                     "stage1/avg_reward": avg_reward,
+                    "stage1/avg_output_kl": avg_output_kl,
+                    "stage1/avg_pinsker_bound": avg_pinsker_bound,
+                    "stage1/output_kl_threshold": float(stage1_kl_threshold),
                     "stage1/avg_loss": avg_loss,
                     "stage1/avg_metric1": avg_m1,
                     "stage1/avg_metric2": avg_m2,
@@ -1048,6 +1197,9 @@ def run_stage1(workflow):
                     "stage1/best_reward": float(best_reward),
                     "stage1/best_cost": (
                         float(best_cost) if math.isfinite(best_cost) else None
+                    ),
+                    "stage1/best_output_kl": (
+                        float(best_output_kl) if math.isfinite(best_output_kl) else None
                     ),
                     "stage1/best_feasible": bool(
                         best_config.get("feasible", False)
@@ -1073,7 +1225,8 @@ def run_stage1(workflow):
                         f"回合（Episode） {episode + 1}",
                         (
                             f"平均奖励: {avg_reward:.4f}, 可行率: {window_feasible_rate:.1%}, "
-                            f"策略损失: {policy_loss:.4f}, 价值损失: {value_loss:.4f}"
+                            f"输出KL(T={stage1_kl_temperature:g}): {avg_output_kl:.6f} "
+                            f"(上限 {stage1_kl_threshold:.6f}), 价值损失: {value_loss:.4f}"
                         ),
                         (
                             f"[PPO] 熵: {entropy:.4f}, Exact-KL: {update_metrics['exact_kl']:.5f}, "
@@ -1189,6 +1342,7 @@ def run_stage1(workflow):
                     structured_run_id=stage1_data_writer.run_id,
                     structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
                     cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
+                    episode_output_kls=episode_output_kls,
                 )
                 if not _stage1_reached_episode_cap:
                     if _stage1_parallel_runner is not None:
@@ -1237,6 +1391,7 @@ def run_stage1(workflow):
                     structured_run_id=stage1_data_writer.run_id,
                     structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
                     cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
+                    episode_output_kls=episode_output_kls,
                 )
                 consume_stop_flag_file(stage1_stop_flag_path)
                 stage1_data_writer.write_summary({

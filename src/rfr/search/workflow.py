@@ -141,6 +141,10 @@ class SearchWorkflow(TrainerCallback):
                  final_eval_only=False,
                  resume_run_dir='',
                  stage1_accuracy_tolerance=None,
+                 stage1_calib_size=stage1_config.STAGE1_CALIB_SIZE,
+                 stage1_kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
+                 stage1_prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
+                 stage1_kl_threshold=None,
                  stage2_limit_tolerance=None,
                  stage2_stability_tolerance=None,
                  stage2_stability_multiplier=2.0,
@@ -224,6 +228,10 @@ class SearchWorkflow(TrainerCallback):
             )
         from rfr.search.rl.stage1.eval_cache import Stage1EvalCache
         self._eval_cache = Stage1EvalCache()
+        self._stage1_fidelity_cache = Stage1EvalCache()
+        self._stage1_worker_fidelity_cache = Stage1EvalCache()
+        self._stage1_plain_probs_cache = {}
+        self._stage1_plain_probs_lock = threading.Lock()
 
 
         self._stage1_worker_eval_cache = Stage1EvalCache()
@@ -271,6 +279,29 @@ class SearchWorkflow(TrainerCallback):
             pin_memory=_pin,
         )
 
+
+        self.stage1_calib_size = self._coerce_positive_int(
+            stage1_calib_size if stage1_calib_size not in (None, "") else stage1_config.STAGE1_CALIB_SIZE,
+            'stage1_calib_size',
+        )
+        self.stage1_kl_temperature = float(
+            stage1_kl_temperature if stage1_kl_temperature not in (None, "") else stage1_config.STAGE1_KL_TEMPERATURE
+        )
+        if self.stage1_kl_temperature <= 0.0:
+            raise ValueError(f"stage1_kl_temperature must be positive, got {stage1_kl_temperature!r}")
+        self.stage1_prob_tolerance = float(
+            stage1_prob_tolerance if stage1_prob_tolerance not in (None, "") else stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE
+        )
+        if not 0.0 < self.stage1_prob_tolerance < 1.0:
+            raise ValueError(f"stage1_prob_tolerance must be in (0, 1), got {stage1_prob_tolerance!r}")
+        if stage1_kl_threshold in (None, ""):
+            self.stage1_kl_threshold = stage1_config.pinsker_kl_threshold(self.stage1_prob_tolerance)
+            self.stage1_kl_threshold_mode = "pinsker"
+        else:
+            self.stage1_kl_threshold = float(stage1_kl_threshold)
+            if self.stage1_kl_threshold <= 0.0:
+                raise ValueError(f"stage1_kl_threshold must be positive, got {stage1_kl_threshold!r}")
+            self.stage1_kl_threshold_mode = "direct"
 
         self._prepare_rl_datasets(
             train_data=train_data,
@@ -1003,7 +1034,10 @@ class SearchWorkflow(TrainerCallback):
             self.dataloaders.pop(split_name, None)
             return
 
-        cache_eval_batches = split_name == "validation_full"
+        cache_eval_batches = split_name in (
+            "validation_full",
+            stage1_config.STAGE1_CALIB_SPLIT,
+        )
         self.dataset_splits[split_name] = dataset
         dataloader = self._make_dataloader(dataset)
         self.dataloaders[split_name] = tuple(dataloader) if cache_eval_batches else dataloader
@@ -1011,6 +1045,59 @@ class SearchWorkflow(TrainerCallback):
     def has_dataset_split(self, split_name):
         return self.dataloaders.get(split_name) is not None
 
+    @staticmethod
+    def _build_stage1_calibration_dataset(train_data, calib_size: int, seed: int = 42):
+        """Deterministically sample a stratified unlabeled calibration subset from train_data."""
+        if train_data is None:
+            return None
+        total = len(train_data)
+        target = min(int(calib_size), int(total))
+        if target <= 0 or target >= total:
+            return train_data
+
+        selected_indices = None
+        try:
+            label_col = None
+            for col in ("labels", "label"):
+                try:
+                    raw_col = train_data[col]
+                    if len(raw_col) == total:
+                        label_col = raw_col
+                        break
+                except Exception:
+                    continue
+            if label_col is not None:
+                labels = np.asarray(
+                    [int(v.item()) if hasattr(v, "item") else int(v) for v in label_col],
+                    dtype=np.int64,
+                )
+                if len(set(labels.tolist())) >= 2:
+                    from sklearn.model_selection import train_test_split
+
+                    positions = np.arange(total, dtype=np.int64)
+                    picked, _ = train_test_split(
+                        positions,
+                        train_size=target,
+                        random_state=int(seed),
+                        shuffle=True,
+                        stratify=labels,
+                    )
+                    picked_list = sorted(int(x) for x in np.asarray(picked).reshape(-1))
+                    if len(picked_list) == target:
+                        selected_indices = picked_list
+        except Exception:
+            selected_indices = None
+
+        if selected_indices is None:
+            rng = np.random.default_rng(int(seed))
+            selected_indices = sorted(
+                int(x) for x in rng.choice(total, size=target, replace=False).tolist()
+            )
+
+        if hasattr(train_data, "select"):
+            return train_data.select(selected_indices)
+        from torch.utils.data import Subset
+        return Subset(train_data, selected_indices)
 
     def _prepare_rl_datasets(self, train_data, train_probe, validation_data):
         self.dataset_splits = {}
@@ -1020,8 +1107,21 @@ class SearchWorkflow(TrainerCallback):
         self._register_dataset_split("train_probe", train_probe)
         self._register_dataset_split("validation_full", validation_data)
 
+        calib_size = int(getattr(self, "stage1_calib_size", stage1_config.STAGE1_CALIB_SIZE))
+        stage1_calib = self._build_stage1_calibration_dataset(
+            train_data if train_data is not None else train_probe,
+            calib_size=calib_size,
+            seed=42,
+        )
+        self._register_dataset_split(stage1_config.STAGE1_CALIB_SPLIT, stage1_calib)
+
         self.dataloader_train = self.dataloaders.get("train")
         self.dataloader_test = self.dataloaders.get("validation_full")
+
+    def get_stage1_calib_split_name(self):
+        if self.has_dataset_split(stage1_config.STAGE1_CALIB_SPLIT):
+            return stage1_config.STAGE1_CALIB_SPLIT
+        return TRAIN_PROBE_SPLIT
 
     def get_reward_reference_split_name(self):
         return TRAIN_PROBE_SPLIT
@@ -1297,6 +1397,218 @@ class SearchWorkflow(TrainerCallback):
             if int_value not in allowed_set:
                 invalid.add(int_value)
         return sorted(invalid)
+
+    @staticmethod
+    def _compute_temperature_kl(
+            logits: Any,
+            plain_probs_t: torch.Tensor,
+            temperature: float,
+    ) -> float:
+        """Compute mean temperature-softened KL(P_T || Q_T) against plaintext BERT."""
+        logits_t = torch.as_tensor(logits, dtype=torch.float32)
+        if logits_t.ndim != 2 or logits_t.shape[1] < 2:
+            raise ValueError(
+                f"Temperature-KL fidelity requires 2D classification logits, got shape {tuple(logits_t.shape)}"
+            )
+        temp = float(temperature)
+        if temp <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature!r}")
+        log_q = torch.nn.functional.log_softmax(logits_t / temp, dim=-1)
+        kl_val = torch.nn.functional.kl_div(
+            log_q,
+            plain_probs_t.to(dtype=torch.float32),
+            reduction="batchmean",
+        ).item()
+        return float(max(0.0, kl_val))
+
+    def _get_stage1_plain_probs(self, split_name: str, temperature: float) -> torch.Tensor:
+        key = (str(split_name), round(float(temperature), 6))
+        lock = getattr(self, "_stage1_plain_probs_lock", None)
+        cache = getattr(self, "_stage1_plain_probs_cache", {})
+        if lock is not None:
+            with lock:
+                probs = cache.get(key)
+        else:
+            probs = cache.get(key)
+        if probs is None:
+            raise RuntimeError(
+                f"Plaintext KL reference has not been prepared for split={split_name!r}, T={temperature}"
+            )
+        return probs
+
+    def prepare_stage1_kl_reference(
+            self,
+            split_name: Optional[str] = None,
+            temperature: Optional[float] = None,
+    ) -> Tuple[float, float, float, float]:
+        """Run plaintext BERT once on the calibration split and cache P_T = softmax(z_plain / T)."""
+        resolved_split = split_name or self.get_stage1_calib_split_name()
+        temp = float(
+            self.stage1_kl_temperature if temperature is None else temperature
+        )
+        base_gelu, base_softmax = self.get_stage1_exact_baseline_configuration()
+        self.apply_configuration(base_gelu, base_softmax)
+        dataloader = self.dataloaders[resolved_split]
+        self.model.eval()
+        if not self._eval_infra_ready:
+            self.model.to(self.device)
+            self._eval_infra_ready = True
+        eval_res = run_installed_model_on_dataloader(
+            self.model,
+            dataloader,
+            device=self.device,
+            metric_profile=self.dataset_key,
+            use_train=False,
+            split_name=resolved_split,
+            loss_average="sample",
+        )
+        plain_logits_t = torch.as_tensor(eval_res.logits, dtype=torch.float32)
+        if plain_logits_t.ndim != 2 or plain_logits_t.shape[1] < 2:
+            raise ValueError(
+                f"Plaintext KL reference requires 2D classification logits, got shape {tuple(plain_logits_t.shape)}"
+            )
+        plain_probs_t = torch.softmax(plain_logits_t / temp, dim=-1).detach().cpu()
+        key = (str(resolved_split), round(temp, 6))
+        lock = getattr(self, "_stage1_plain_probs_lock", None)
+        if not hasattr(self, "_stage1_plain_probs_cache"):
+            self._stage1_plain_probs_cache = {}
+        if lock is not None:
+            with lock:
+                self._stage1_plain_probs_cache[key] = plain_probs_t
+        else:
+            self._stage1_plain_probs_cache[key] = plain_probs_t
+        m1, m2 = self._stage1_metric_pair_from_eval_result(eval_res)
+        return float(eval_res.loss), float(m1), float(m2), float(eval_res.time_ms)
+
+    def stage1_evaluate_fidelity(
+            self,
+            gelu_degrees: Sequence[int],
+            softmax_degrees: Sequence[int],
+            split: Optional[str] = None,
+            temperature: Optional[float] = None,
+    ) -> Tuple[float, float, float, float, float]:
+        """Evaluate Stage-1 candidate and return (loss, m1, m2, time_ms, output_kl)."""
+        split_name = split or self.get_stage1_calib_split_name()
+        temp = float(
+            self.stage1_kl_temperature if temperature is None else temperature
+        )
+        cache_key = (
+            tuple(int(d) for d in gelu_degrees),
+            tuple(int(d) for d in softmax_degrees),
+            str(split_name),
+            round(temp, 6),
+        )
+        cached = self._stage1_fidelity_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        plain_probs_t = self._get_stage1_plain_probs(split_name, temp)
+        cfg_sig = (
+            tuple(int(d) for d in gelu_degrees),
+            tuple(int(d) for d in softmax_degrees),
+        )
+        if self._last_applied_config != cfg_sig:
+            self.apply_configuration(gelu_degrees, softmax_degrees)
+            self._last_applied_config = cfg_sig
+        self.model.eval()
+        if not self._eval_infra_ready:
+            self.model.to(self.device)
+            self._eval_infra_ready = True
+        dataloader = self.dataloaders[split_name]
+        eval_res = run_installed_model_on_dataloader(
+            self.model,
+            dataloader,
+            device=self.device,
+            metric_profile=self.dataset_key,
+            use_train=False,
+            split_name=split_name,
+            loss_average="sample",
+        )
+        m1, m2 = self._stage1_metric_pair_from_eval_result(eval_res)
+        output_kl = self._compute_temperature_kl(eval_res.logits, plain_probs_t, temp)
+        result = (
+            float(eval_res.loss),
+            float(m1),
+            float(m2),
+            float(eval_res.time_ms),
+            float(output_kl),
+        )
+        self._stage1_fidelity_cache.put(cache_key, result)
+        return result
+
+    def _stage1_evaluate_fidelity_on_model(
+            self,
+            *,
+            model,
+            handler,
+            device,
+            gelu_degrees,
+            softmax_degrees,
+            split_name,
+            temperature=None,
+    ) -> Tuple[float, float, float, float, float]:
+        """Stateless multi-GPU worker variant returning (loss, m1, m2, time_ms, output_kl)."""
+        if handler is None or model is None or device is None:
+            raise ValueError("_stage1_evaluate_fidelity_on_model requires explicit model/handler/device")
+        if split_name is None:
+            raise ValueError("_stage1_evaluate_fidelity_on_model requires explicit split_name")
+        temp = float(
+            self.stage1_kl_temperature if temperature is None else temperature
+        )
+        cache_key = (
+            tuple(int(d) for d in gelu_degrees),
+            tuple(int(d) for d in softmax_degrees),
+            str(split_name),
+            round(temp, 6),
+        )
+        shared_cache = getattr(self, "_stage1_worker_fidelity_cache", None)
+        if shared_cache is not None:
+            cached = shared_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        plain_probs_t = self._get_stage1_plain_probs(split_name, temp)
+        handler_layer_name = "model." + self.layers_attribute
+        model.eval()
+        cfg_sig = (
+            tuple(int(d) for d in gelu_degrees),
+            tuple(int(d) for d in softmax_degrees),
+        )
+        previous_cfg = getattr(handler, "_last_stage1_applied_config", None)
+        if previous_cfg != cfg_sig:
+            handler._last_stage1_applied_config = None
+            _install_stage1_function_configuration(
+                handler,
+                handler_layer_name,
+                cfg_sig,
+                previous_cfg=previous_cfg,
+            )
+            handler._last_stage1_applied_config = cfg_sig
+
+        dataloader = self.dataloaders[split_name]
+        _forward_t0 = time.time()
+        eval_res = run_installed_model_on_dataloader(
+            model,
+            dataloader,
+            device=device,
+            metric_profile=self.dataset_key,
+            use_train=False,
+            split_name=split_name,
+            loss_average="sample",
+        )
+        self._record_stage1_parallel_model_forward(time.time() - _forward_t0)
+        m1, m2 = self._stage1_metric_pair_from_eval_result(eval_res)
+        output_kl = self._compute_temperature_kl(eval_res.logits, plain_probs_t, temp)
+        result = (
+            float(eval_res.loss),
+            float(m1),
+            float(m2),
+            float(eval_res.time_ms),
+            float(output_kl),
+        )
+        if shared_cache is not None:
+            shared_cache.put(cache_key, result)
+        return result
 
     def stage1_evaluate(self, gelu_degrees, softmax_degrees, use_train=True, split=None):
         """Stage-1 scoring is plaintext-only: replace GELU/Softmax, no BLB noise."""

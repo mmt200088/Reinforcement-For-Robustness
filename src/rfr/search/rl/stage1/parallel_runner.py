@@ -84,6 +84,7 @@ class EpisodeRollout:
     feasible: bool
     gelu_config: List[int]
     softmax_config: List[int]
+    episode_output_kl: float = 0.0
     final_config_metrics: Optional[Dict[str, float]] = None
 
     def to_buffer_dict(self) -> Dict[str, Any]:
@@ -442,6 +443,7 @@ def build_stage1_parallel_runner(
         collect_episode_fn: Callable[..., EpisodeRollout],
         device_ids: Sequence[int],
         eval_split_name: str,
+        kl_temperature: Optional[float] = None,
         log_fn: Optional[Callable[[str], None]] = None,
 ) -> Stage1ParallelRunner:
     """Construct a Stage1ParallelRunner with one worker per device id.
@@ -496,6 +498,7 @@ def build_stage1_parallel_runner(
         handler=primary_handler,
         device=primary_device,
         eval_split_name=eval_split_name,
+        kl_temperature=kl_temperature,
     )
     primary_env = env_factory(primary_model, primary_handler, primary_device, primary_eval_wrapper)
     workers.append(Stage1RolloutWorker(
@@ -529,6 +532,7 @@ def build_stage1_parallel_runner(
             handler=replica_handler,
             device=device,
             eval_split_name=eval_split_name,
+            kl_temperature=kl_temperature,
         )
         replica_env = env_factory(replica, replica_handler, device, replica_eval_wrapper)
         workers.append(Stage1RolloutWorker(
@@ -558,21 +562,23 @@ def _build_per_worker_eval_wrapper(
         handler: Any,
         device: torch.device,
         eval_split_name: str,
+        kl_temperature: Optional[float] = None,
 ) -> Any:
     """Return an object with ``evaluate_model(gelu_arr, softmax_arr) -> tuple``
     that delegates into the worker's replica via the evaluator's stateless
-    helper. Matches the single-GPU ``RLEvaluatorWrapper`` contract used by
-    ``TransformerOptEnv``."""
+    fidelity helper. Matches the single-GPU ``RLEvaluatorWrapper`` contract
+    used by ``TransformerOptEnv``."""
 
     class _WorkerEvalWrapper:
         def evaluate_model(self, gelu_arr: Sequence[int], softmax_arr: Sequence[int]):
-            return evaluator._stage1_evaluate_on_model(
+            return evaluator._stage1_evaluate_fidelity_on_model(
                 model=model,
                 handler=handler,
                 device=device,
                 gelu_degrees=gelu_arr,
                 softmax_degrees=softmax_arr,
                 split_name=eval_split_name,
+                temperature=kl_temperature,
             )
 
     return _WorkerEvalWrapper()

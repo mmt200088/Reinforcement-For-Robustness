@@ -48,7 +48,33 @@ REWARD_THRESHOLD = 0.005
 REWARD_FEASIBLE_BASE = 1.0
 REWARD_INFEASIBLE_BASE = 1.0
 REWARD_INFEASIBLE_SCALE = 2.0
-REWARD_INFEASIBLE_STEEPNESS = 5.0
+REWARD_INFEASIBLE_STEEPNESS = 1.0
+
+STAGE1_CALIB_SPLIT = "stage1_calib"
+STAGE1_CALIB_SIZE = 512
+STAGE1_KL_TEMPERATURE = 2.0
+STAGE1_PROB_DEVIATION_TOLERANCE = 0.015
+
+
+def pinsker_kl_threshold(prob_deviation_tolerance):
+    """Derive a KL ceiling from max average probability deviation via Pinsker's inequality.
+
+    For binary/categorical classification, enforcing ``mean_KL <= 2 * delta^2``
+    is a sufficient condition (via Pinsker + Jensen) ensuring the calibration-set
+    average absolute probability deviation does not exceed ``delta``.
+    """
+    delta = float(prob_deviation_tolerance)
+    if not 0.0 < delta < 1.0:
+        raise ValueError(
+            f"stage1_prob_tolerance must be in (0, 1), got {prob_deviation_tolerance!r}"
+        )
+    return float(2.0 * delta * delta)
+
+
+def pinsker_prob_bound(output_kl):
+    """Map an output KL divergence to its Pinsker probability-deviation upper bound."""
+    kl_val = max(0.0, float(output_kl))
+    return float((0.5 * kl_val) ** 0.5)
 
 
 VALUE_CLIP_RANGE = 0.2

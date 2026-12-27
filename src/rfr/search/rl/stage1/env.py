@@ -1,4 +1,4 @@
-"""Stage-1 policy environment: 3-action layerwise GELU search with post-hoc feasible credit."""
+"""Stage-1 policy environment: 3-action layerwise GELU search with temperature-KL fidelity."""
 
 from __future__ import annotations
 
@@ -12,11 +12,15 @@ class TransformerOptEnv:
 
     Intermediate steps return reward 0.0 so infeasible episodes never receive
     myopic cost bribes. Once all layers are chosen and BERT is evaluated on the
-    probe split, infeasible episodes receive a smooth bounded negative terminal
-    reward ``[0, ..., 0, R_infeasible]`` in ``(-3, -1)``, while feasible
-    episodes redistribute each layer's normalized cost saving back to its own
-    step and place ``REWARD_FEASIBLE_BASE`` (1.0) at the terminal step so the
-    episode total lies cleanly in ``[1.0, 2.0]``.
+    unlabeled calibration split, feasibility is determined purely by whether
+    the temperature-softened output KL divergence against plaintext BERT stays
+    within ``kl_threshold`` (derived from Pinsker's inequality ``2 * delta^2``).
+
+    Infeasible episodes receive a smooth bounded negative terminal reward
+    ``[0, ..., 0, R_infeasible]`` in ``(-3, -1)``. Feasible episodes
+    redistribute each layer's normalized cost saving back to its own step and
+    place ``REWARD_FEASIBLE_BASE`` (1.0) at the terminal step so the episode
+    total lies cleanly in ``[1.0, 2.0]``.
     """
 
     def __init__(
@@ -25,7 +29,9 @@ class TransformerOptEnv:
         baseline_cost,
         baseline_metrics,
         evaluator,
-        constraint_limits=None,
+        kl_threshold=None,
+        kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
+        prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
         num_metrics=2,
     ):
         self.total_layers = int(total_layers)
@@ -36,18 +42,16 @@ class TransformerOptEnv:
         self.evaluator = evaluator
         self.num_metrics = int(num_metrics)
 
-        if constraint_limits is None:
-            self.constraint_limits = {
-                "loss": float(self.baseline_loss * (1.0 + stage1_config.REWARD_THRESHOLD)),
-                "metric1": float(self.baseline_p * (1.0 - stage1_config.REWARD_THRESHOLD)),
-                "metric2": float(self.baseline_s * (1.0 - stage1_config.REWARD_THRESHOLD)),
-            }
+        self.kl_temperature = float(kl_temperature)
+        if self.kl_temperature <= 0.0:
+            raise ValueError(f"kl_temperature must be > 0, got {kl_temperature!r}")
+        self.prob_tolerance = float(prob_tolerance)
+        if kl_threshold is None:
+            self.kl_threshold = stage1_config.pinsker_kl_threshold(self.prob_tolerance)
         else:
-            self.constraint_limits = {
-                "loss": float(constraint_limits["loss"]),
-                "metric1": float(constraint_limits["metric1"]),
-                "metric2": float(constraint_limits["metric2"]),
-            }
+            self.kl_threshold = float(kl_threshold)
+            if self.kl_threshold <= 0.0:
+                raise ValueError(f"kl_threshold must be > 0, got {kl_threshold!r}")
 
         self.max_gelu_cost = float(stage1_config.GELU_COST[4])
         self.min_gelu_cost = float(stage1_config.GELU_COST[1])
@@ -128,40 +132,39 @@ class TransformerOptEnv:
         return self._get_state(), float(layer_rewards[-1]), True, info
 
     def _compute_terminal_rewards(self):
-        """Evaluate the completed configuration and build per-layer rewards."""
+        """Evaluate output temperature-KL fidelity and build per-layer rewards."""
         gelu_arr = np.array(self.gelu_config, dtype=int)
         softmax_arr = np.array(self.softmax_config, dtype=int)
-        loss, m1, m2, _ = self.evaluator.evaluate_model(gelu_arr, softmax_arr)
+        eval_out = self.evaluator.evaluate_model(gelu_arr, softmax_arr)
+        if len(eval_out) != 5:
+            raise ValueError(
+                "Stage-1 fidelity evaluator must return "
+                "(loss, metric1, metric2, time_ms, output_kl), "
+                f"got tuple of length {len(eval_out)}"
+            )
+        loss, m1, m2, _time_ms, output_kl = eval_out
 
         loss = float(loss)
         m1 = float(m1)
         m2 = float(m2)
+        output_kl = max(0.0, float(output_kl))
+        pinsker_bound = stage1_config.pinsker_prob_bound(output_kl)
         self.current_episode_metrics = {
             "loss": loss,
             "metric1": m1,
             "metric2": m2,
+            "output_kl": output_kl,
+            "pinsker_bound": pinsker_bound,
             "cost": float(self.accumulated_cost),
         }
 
-        loss_limit = self.constraint_limits["loss"]
-        m1_limit = self.constraint_limits["metric1"]
-        m2_limit = self.constraint_limits["metric2"]
-
-        is_feasible = (
-            loss <= loss_limit
-            and m1 >= m1_limit
-            and (self.num_metrics == 1 or m2 >= m2_limit)
-        )
+        is_feasible = bool(output_kl <= self.kl_threshold)
 
         if not is_feasible:
-            d_loss = max(0.0, (loss - loss_limit) / max(abs(loss_limit), 1e-6))
-            d_m1 = max(0.0, (m1_limit - m1) / max(abs(m1_limit), 1e-6))
-            d_m2 = (
-                0.0
-                if self.num_metrics == 1
-                else max(0.0, (m2_limit - m2) / max(abs(m2_limit), 1e-6))
+            violation = max(
+                0.0,
+                (output_kl - self.kl_threshold) / max(self.kl_threshold, 1e-12),
             )
-            violation = d_loss + d_m1 + d_m2
             terminal_penalty = -(
                 stage1_config.REWARD_INFEASIBLE_BASE
                 + stage1_config.REWARD_INFEASIBLE_SCALE

@@ -350,11 +350,19 @@ def collect_stage1_episode(
     episode_loss = float(metrics["loss"]) if metrics is not None else 0.0
     episode_metric1 = float(metrics["metric1"]) if metrics is not None else 0.0
     episode_metric2 = float(metrics["metric2"]) if metrics is not None else 0.0
+    episode_output_kl = float(metrics.get("output_kl", 0.0)) if metrics is not None else 0.0
+    episode_pinsker_bound = (
+        float(metrics.get("pinsker_bound", stage1_config.pinsker_prob_bound(episode_output_kl)))
+        if metrics is not None
+        else 0.0
+    )
     final_config_metrics = (
         {
             "loss": episode_loss,
             "metric1": episode_metric1,
             "metric2": episode_metric2,
+            "output_kl": episode_output_kl,
+            "pinsker_bound": episode_pinsker_bound,
             "cost": float(metrics["cost"]),
         }
         if metrics is not None
@@ -379,6 +387,7 @@ def collect_stage1_episode(
         feasible=feasible,
         gelu_config=list(env.gelu_config),
         softmax_config=list(env.softmax_config),
+        episode_output_kl=episode_output_kl,
         final_config_metrics=final_config_metrics,
     )
 
@@ -399,7 +408,9 @@ def _build_stage1_parallel_runner(
     *,
     baseline_metrics,
     base_tot_c,
-    constraint_limits,
+    kl_threshold,
+    kl_temperature,
+    prob_tolerance,
     eval_split_name,
 ):
     """Construct the Stage-1 multi-GPU rollout runner once at training start."""
@@ -421,7 +432,9 @@ def _build_stage1_parallel_runner(
             base_tot_c,
             baseline_metrics,
             eval_wrapper,
-            constraint_limits=dict(constraint_limits),
+            kl_threshold=float(kl_threshold),
+            kl_temperature=float(kl_temperature),
+            prob_tolerance=float(prob_tolerance),
             num_metrics=num_metrics,
         )
 
@@ -440,5 +453,6 @@ def _build_stage1_parallel_runner(
         collect_episode_fn=collect_episode,
         device_ids=device_ids,
         eval_split_name=eval_split_name,
+        kl_temperature=float(kl_temperature),
         log_fn=workflow.log,
     )

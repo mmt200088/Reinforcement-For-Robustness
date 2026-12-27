@@ -38,6 +38,10 @@ Stage 1 PPO:
   --stage1-search-episodes N
   --stage1-search-lr FLOAT
   --ppo-update-interval N
+  --stage1-calib-size N
+  --stage1-kl-temperature FLOAT
+  --stage1-prob-tolerance FLOAT
+  --stage1-kl-threshold FLOAT
   --stage1-accuracy-tolerance FLOAT
   --stage1-rl-devices auto|DEVICE_LIST
   --wandb-project NAME
@@ -220,6 +224,10 @@ DRY_RUN="false"
 STAGE1_EPISODES="51000"
 STAGE1_LR="5e-5"
 PPO_UPDATE_INTERVAL="32"
+STAGE1_CALIB_SIZE="512"
+STAGE1_KL_TEMPERATURE="2.0"
+STAGE1_PROB_TOLERANCE="0.015"
+STAGE1_KL_THRESHOLD=""
 STAGE1_ACCURACY_TOLERANCE="0.001"
 STAGE1_RL_DEVICES=""
 WANDB_PROJECT_ARG=""
@@ -294,6 +302,10 @@ while [ "$#" -gt 0 ]; do
     --stage1-search-episodes) require_value "$@"; STAGE1_EPISODES="$2"; shift 2 ;;
     --stage1-search-lr) require_value "$@"; STAGE1_LR="$2"; shift 2 ;;
     --ppo-update-interval) require_value "$@"; PPO_UPDATE_INTERVAL="$2"; shift 2 ;;
+    --stage1-calib-size) require_value "$@"; STAGE1_CALIB_SIZE="$2"; shift 2 ;;
+    --stage1-kl-temperature) require_value "$@"; STAGE1_KL_TEMPERATURE="$2"; shift 2 ;;
+    --stage1-prob-tolerance) require_value "$@"; STAGE1_PROB_TOLERANCE="$2"; shift 2 ;;
+    --stage1-kl-threshold) require_value "$@"; STAGE1_KL_THRESHOLD="$2"; shift 2 ;;
     --stage1-accuracy-tolerance) require_value "$@"; STAGE1_ACCURACY_TOLERANCE="$2"; shift 2 ;;
     --stage1-rl-devices) require_value "$@"; STAGE1_RL_DEVICES="$2"; shift 2 ;;
     --wandb-project) require_value "$@"; WANDB_PROJECT_ARG="$2"; shift 2 ;;
@@ -355,15 +367,18 @@ case "$DATASET" in mrpc|rte|sst2) ;; *) fail "unsupported dataset: $DATASET" ;; 
 case "$MODEL_TYPE" in bert-base|bert-large) ;; *) fail "unsupported model type: $MODEL_TYPE" ;; esac
 case "$ELASTIC_GPU_MODE" in auto|off) ;; *) fail "elastic GPU mode must be auto or off" ;; esac
 
-for value in "$BATCH_SIZE" "$STAGE2_INFERENCE_BATCH_SIZE" "$PPO_UPDATE_INTERVAL" "$STAGE2_ROLLOUT_SIZE" "$STAGE2_SAVE_INTERVAL" "$STAGE2_EVAL_INTERVAL" "$STAGE2_K_TRIALS" "$STAGE2_PROBE_SIZE" "$ELASTIC_GPU_MAX_RESTARTS" "$BO_STAGE1_NO_IMPROVEMENT" "$BO_STAGE2_NO_IMPROVEMENT" "$GREEDY_STAGE1_NO_IMPROVEMENT_ROUNDS" "$GREEDY_STAGE2_NO_IMPROVEMENT_ROUNDS" "$GA_STAGE1_GENERATIONS" "$GA_STAGE2_GENERATIONS"; do
+for value in "$BATCH_SIZE" "$STAGE2_INFERENCE_BATCH_SIZE" "$PPO_UPDATE_INTERVAL" "$STAGE1_CALIB_SIZE" "$STAGE2_ROLLOUT_SIZE" "$STAGE2_SAVE_INTERVAL" "$STAGE2_EVAL_INTERVAL" "$STAGE2_K_TRIALS" "$STAGE2_PROBE_SIZE" "$ELASTIC_GPU_MAX_RESTARTS" "$BO_STAGE1_NO_IMPROVEMENT" "$BO_STAGE2_NO_IMPROVEMENT" "$GREEDY_STAGE1_NO_IMPROVEMENT_ROUNDS" "$GREEDY_STAGE2_NO_IMPROVEMENT_ROUNDS" "$GA_STAGE1_GENERATIONS" "$GA_STAGE2_GENERATIONS"; do
   is_positive_integer "$value" || fail "expected a positive integer, got: $value"
 done
 for value in "$STAGE1_EPISODES" "$STAGE2_EPISODES" "$ELASTIC_GPU_RECOVERY_INTERVAL"; do
   is_nonnegative_integer "$value" || fail "expected a nonnegative integer, got: $value"
 done
-for value in "$STAGE1_LR" "$STAGE2_LR" "$STAGE2_STABILITY_MULTIPLIER"; do
+for value in "$STAGE1_LR" "$STAGE2_LR" "$STAGE1_KL_TEMPERATURE" "$STAGE1_PROB_TOLERANCE" "$STAGE2_STABILITY_MULTIPLIER"; do
   is_positive_number "$value" || fail "expected a positive number, got: $value"
 done
+if [ -n "$STAGE1_KL_THRESHOLD" ]; then
+  is_positive_number "$STAGE1_KL_THRESHOLD" || fail "expected a positive number for --stage1-kl-threshold, got: $STAGE1_KL_THRESHOLD"
+fi
 for value in "$STAGE1_ACCURACY_TOLERANCE" "$STAGE2_LIMIT_TOLERANCE" "$STAGE2_STABILITY_TOLERANCE"; do
   is_nonnegative_number "$value" || fail "expected a nonnegative number, got: $value"
 done
@@ -438,7 +453,15 @@ fi
 
 STABILITY_KEY="stage2_stability_multiplier"
 STABILITY_VALUE="$STAGE2_STABILITY_MULTIPLIER"
-CONSTRAINT_SLUG="s1t${STAGE1_ACCURACY_TOLERANCE}_s2t${STAGE2_LIMIT_TOLERANCE}_s2st${STABILITY_VALUE}"
+if [ "$ALGORITHM" = "rl" ] && [ "$MODE" = "stage1-only" ]; then
+  if [ -n "$STAGE1_KL_THRESHOLD" ]; then
+    CONSTRAINT_SLUG="s1kl_t${STAGE1_KL_TEMPERATURE}_tau${STAGE1_KL_THRESHOLD}_n${STAGE1_CALIB_SIZE}"
+  else
+    CONSTRAINT_SLUG="s1kl_t${STAGE1_KL_TEMPERATURE}_d${STAGE1_PROB_TOLERANCE}_n${STAGE1_CALIB_SIZE}"
+  fi
+else
+  CONSTRAINT_SLUG="s1t${STAGE1_ACCURACY_TOLERANCE}_s2t${STAGE2_LIMIT_TOLERANCE}_s2st${STABILITY_VALUE}"
+fi
 if [ -n "$RUN_TAG" ]; then
   SAFE_TAG="$(printf '%s' "$RUN_TAG" | tr -c 'A-Za-z0-9_-' '_')"
   CONSTRAINT_SLUG="${CONSTRAINT_SLUG}__${SAFE_TAG}"
@@ -513,6 +536,9 @@ CMD=(
   --stage1_rl_lr "$STAGE1_LR"
   --stage2_rl_lr "$STAGE2_LR"
   --stage1_accuracy_tolerance "$STAGE1_ACCURACY_TOLERANCE"
+  --stage1_calib_size "$STAGE1_CALIB_SIZE"
+  --stage1_kl_temperature "$STAGE1_KL_TEMPERATURE"
+  --stage1_prob_tolerance "$STAGE1_PROB_TOLERANCE"
   --stage2_limit_tolerance "$STAGE2_LIMIT_TOLERANCE"
   --stage2_stability_tolerance "$STAGE2_STABILITY_TOLERANCE"
   --stage2_stability_multiplier "$STAGE2_STABILITY_MULTIPLIER"
@@ -554,6 +580,9 @@ CMD=(
   --comparator_stage1_only "$COMPARATOR_STAGE1_ONLY"
 )
 
+if [ -n "$STAGE1_KL_THRESHOLD" ]; then
+  CMD+=(--stage1_kl_threshold "$STAGE1_KL_THRESHOLD")
+fi
 if [ -n "$REWARD_DEVICES" ]; then
   CMD+=(--blb_v3_reward_devices "$REWARD_DEVICES")
 fi
