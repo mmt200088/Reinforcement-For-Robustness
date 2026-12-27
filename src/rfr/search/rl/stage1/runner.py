@@ -1613,7 +1613,7 @@ def run_stage1(workflow):
                 episodes_ma = episodes
 
             dataset_info = f" ({workflow.data_path})"
-            val_guided_info = " [Train Probe]"
+            val_guided_info = " [Stage-1 Calib KL]"
 
             if _num_m == 1:
                 fig, axes = plt.subplots(1, 3, figsize=(18, 5))
