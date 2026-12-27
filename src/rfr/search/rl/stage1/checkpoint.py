@@ -12,7 +12,7 @@ from rfr.preparation.data.protocol import PROTOCOL_SCHEMA, validate_dataset_prot
 
 
 STAGE1_CHECKPOINT_FILENAME = "stage1_rl_checkpoint.pt"
-STAGE1_CHECKPOINT_VERSION = 4
+STAGE1_CHECKPOINT_VERSION = 5
 
 
 def _serialize_numpy(obj):

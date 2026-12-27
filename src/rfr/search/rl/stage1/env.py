@@ -17,10 +17,10 @@ class TransformerOptEnv:
     within ``kl_threshold`` (derived from Pinsker's inequality ``2 * delta^2``).
 
     Infeasible episodes receive a smooth bounded negative terminal reward
-    ``[0, ..., 0, R_infeasible]`` in ``(-3, -1)``. Feasible episodes
-    redistribute each layer's normalized cost saving back to its own step and
-    place ``REWARD_FEASIBLE_BASE`` (1.0) at the terminal step so the episode
-    total lies cleanly in ``[1.0, 2.0]``.
+    ``[0, ..., 0, R_infeasible]`` in ``(-1.0, 0.0)``. Feasible episodes
+    redistribute each layer's normalized cost saving back to its own step so
+    the episode total lies cleanly in ``[0.0, 1.0]`` without an artificial
+    boundary base cliff.
     """
 
     def __init__(
@@ -166,8 +166,7 @@ class TransformerOptEnv:
                 (output_kl - self.kl_threshold) / max(self.kl_threshold, 1e-12),
             )
             terminal_penalty = -(
-                stage1_config.REWARD_INFEASIBLE_BASE
-                + stage1_config.REWARD_INFEASIBLE_SCALE
+                stage1_config.REWARD_INFEASIBLE_SCALE
                 * math.tanh(stage1_config.REWARD_INFEASIBLE_STEEPNESS * violation)
             )
             layer_rewards = [0.0] * (self.total_layers - 1) + [float(terminal_penalty)]
@@ -181,6 +180,5 @@ class TransformerOptEnv:
             float((self.max_gelu_cost - float(stage1_config.GELU_COST[g])) / max_saving_total)
             for g in self.gelu_config
         ]
-        layer_rewards[-1] = float(layer_rewards[-1] + stage1_config.REWARD_FEASIBLE_BASE)
         episode_reward = float(sum(layer_rewards))
         return layer_rewards, episode_reward, True
