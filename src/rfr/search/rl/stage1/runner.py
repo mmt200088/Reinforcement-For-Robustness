@@ -87,6 +87,13 @@ def run_stage1(workflow):
     stage1_kl_threshold_mode = str(
         getattr(workflow, "stage1_kl_threshold_mode", "pinsker")
     )
+    # TEMPORARY A/B SWITCH: shrunk_cliff vs safe_lagrangian.
+    stage1_reward_mode = stage1_config.normalize_stage1_reward_mode(
+        getattr(workflow, "stage1_reward_mode", stage1_config.STAGE1_DEFAULT_REWARD_MODE)
+    )
+    is_safe_lagrangian = (
+        stage1_reward_mode == stage1_config.STAGE1_REWARD_MODE_SAFE_LAGRANGIAN
+    )
     all4_ref_kl = None
 
     if workflow.skip_stage1_rl:
@@ -503,6 +510,7 @@ def run_stage1(workflow):
             n_gtrxl_layers=stage1_config.GTRXL_N_LAYERS,
             d_ff=stage1_config.GTRXL_D_FF,
             dropout=stage1_config.GTRXL_DROPOUT,
+            enable_cost_critic=is_safe_lagrangian,
         ).to(workflow.device)
 
         optimizer = optim.AdamW(
@@ -532,7 +540,8 @@ def run_stage1(workflow):
         online_reward_split = stage1_calib_split
         workflow.log(
             f"[信息] 使用无标签校准集 {online_reward_split} 进行温度-KL 保真度在线评估 "
-            f"(T={stage1_kl_temperature:g}, KL <= {stage1_kl_threshold:.6f})"
+            f"(T={stage1_kl_temperature:g}, KL <= {stage1_kl_threshold:.6f}, "
+            f"reward_mode={stage1_reward_mode})"
         )
         rl_evaluator = RLEvaluatorWrapper(
             workflow, online_reward_split, stage1_kl_temperature
@@ -547,6 +556,7 @@ def run_stage1(workflow):
             kl_temperature=stage1_kl_temperature,
             prob_tolerance=stage1_prob_tolerance,
             num_metrics=workflow.get_num_metrics(),
+            reward_mode=stage1_reward_mode,
         )
 
         _stage1_model_type = (
@@ -641,7 +651,7 @@ def run_stage1(workflow):
                 "entropy_start": float(stage1_config.PPO_ENTROPY_START),
                 "entropy_end": float(stage1_config.PPO_ENTROPY_END),
                 "kl_mode": "exact_analytical",
-                "reward_mode": "feasible_only_posthoc_layerwise",
+                "reward_mode": str(stage1_reward_mode),
             },
         })
         workflow.log(
@@ -669,8 +679,17 @@ def run_stage1(workflow):
             "kl_temperature": float(stage1_kl_temperature),
             "prob_tolerance": float(stage1_prob_tolerance),
             "output_kl_threshold": float(stage1_kl_threshold),
+            "reward_mode": str(stage1_reward_mode),
             "random_seed": int(getattr(workflow, "random_seed", 42)),
         }
+        if is_safe_lagrangian:
+            _stage1_tracker_config.update({
+                "lagrange_lambda_init": float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT),
+                "lagrange_lambda_max": float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
+                "lagrange_ki": float(stage1_config.SAFE_LAGRANGIAN_KI),
+                "lagrange_kp": float(stage1_config.SAFE_LAGRANGIAN_KP),
+                "cost_quad_rho": float(stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO),
+            })
         wandb_logger = Stage1WandbLogger(
             project=str(getattr(workflow, "wandb_project", "") or ""),
             run_name=str(getattr(workflow, "wandb_run_name", "") or ""),
@@ -697,6 +716,7 @@ def run_stage1(workflow):
             kl_temperature=stage1_kl_temperature,
             prob_tolerance=stage1_prob_tolerance,
             eval_split_name=online_reward_split,
+            reward_mode=stage1_reward_mode,
         )
         if _stage1_parallel_runner is not None:
             workflow.log(
@@ -726,6 +746,36 @@ def run_stage1(workflow):
 
         workflow.total_episodes = workflow.stage1_rl_episode_limit or stage1_config.PPO_MAX_EPISODES
         workflow._reset_runtime_ppo_state()
+
+        def _build_ev_runtime_state():
+            state = {
+                "current_episode": int(workflow.current_episode),
+                "stage1_reward_mode": str(stage1_reward_mode),
+                "return_normalizer_mean": float(workflow.return_normalizer.mean),
+                "return_normalizer_var": float(workflow.return_normalizer.var),
+                "return_normalizer_count": float(workflow.return_normalizer.count),
+            }
+            if is_safe_lagrangian:
+                _cn = getattr(workflow, "cost_return_normalizer", None)
+                if _cn is not None:
+                    state["cost_return_normalizer_mean"] = float(_cn.mean)
+                    state["cost_return_normalizer_var"] = float(_cn.var)
+                    state["cost_return_normalizer_count"] = float(_cn.count)
+                state["lagrange_integral"] = float(
+                    getattr(
+                        workflow,
+                        "lagrange_integral",
+                        stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT,
+                    )
+                )
+                state["lagrange_lambda"] = float(
+                    getattr(
+                        workflow,
+                        "lagrange_lambda",
+                        stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT,
+                    )
+                )
+            return state
 
 
         from rfr.search.rl.stage1.checkpoint import (
@@ -767,6 +817,7 @@ def run_stage1(workflow):
                 optimizer,
                 device=workflow.device,
                 expected_dataset_protocol_hash=workflow.dataset_protocol_hash,
+                expected_reward_mode=stage1_reward_mode,
             )
             _stage1_cuda_rng_role_registry = list(
                 ckpt.get("cuda_rng_state_by_role") or ()
@@ -811,6 +862,15 @@ def run_stage1(workflow):
                 workflow.return_normalizer.mean = float(_ev_rt["return_normalizer_mean"])
                 workflow.return_normalizer.var = float(_ev_rt["return_normalizer_var"])
                 workflow.return_normalizer.count = float(_ev_rt["return_normalizer_count"])
+            if is_safe_lagrangian:
+                if "cost_return_normalizer_mean" in _ev_rt and getattr(workflow, "cost_return_normalizer", None) is not None:
+                    workflow.cost_return_normalizer.mean = float(_ev_rt["cost_return_normalizer_mean"])
+                    workflow.cost_return_normalizer.var = float(_ev_rt["cost_return_normalizer_var"])
+                    workflow.cost_return_normalizer.count = float(_ev_rt["cost_return_normalizer_count"])
+                if "lagrange_integral" in _ev_rt:
+                    workflow.lagrange_integral = float(_ev_rt["lagrange_integral"])
+                if "lagrange_lambda" in _ev_rt:
+                    workflow.lagrange_lambda = float(_ev_rt["lagrange_lambda"])
             workflow.log(
                 f"  已恢复至回合 {stage1_resume_start_episode}，"
                 f"将从回合 {stage1_resume_start_episode + 1} "
@@ -987,7 +1047,14 @@ def run_stage1(workflow):
                     _stage1_is_new_best = False
             else:
                 _stage1_is_new_best = bool(
-                    (not _prev_best_feasible) and (episode_reward > best_reward)
+                    (not _prev_best_feasible)
+                    and (
+                        _episode_output_kl < best_output_kl - 1e-12
+                        or (
+                            abs(_episode_output_kl - best_output_kl) <= 1e-12
+                            and float(rollout.episode_cost) < best_cost - 1e-8
+                        )
+                    )
                 )
             if _stage1_is_new_best:
                 best_reward = episode_reward
@@ -1014,6 +1081,10 @@ def run_stage1(workflow):
                 "metric2": float(_episode_metrics["metric2"]),
                 "output_kl": float(_episode_output_kl),
                 "pinsker_bound": float(_episode_pinsker_bound),
+                "cost_signal": (
+                    float(getattr(rollout, "episode_cost_signal", 0.0))
+                    if is_safe_lagrangian else None
+                ),
                 "cost": float(rollout.episode_cost),
                 "feasible": bool(_episode_feasible),
                 "gelu": [int(x) for x in rollout.gelu_config],
@@ -1180,6 +1251,27 @@ def run_stage1(workflow):
                     "best_output_kl_so_far": (
                         float(best_output_kl) if math.isfinite(best_output_kl) else None
                     ),
+                    "reward_mode": str(stage1_reward_mode),
+                    "cost_value_loss": (
+                        float(update_metrics["cost_value_loss"])
+                        if "cost_value_loss" in update_metrics else None
+                    ),
+                    "cost_explained_variance": (
+                        float(update_metrics["cost_explained_variance"])
+                        if "cost_explained_variance" in update_metrics else None
+                    ),
+                    "lagrange_lambda": (
+                        float(update_metrics["lagrange_lambda"])
+                        if "lagrange_lambda" in update_metrics else None
+                    ),
+                    "lagrange_integral": (
+                        float(update_metrics["lagrange_integral"])
+                        if "lagrange_integral" in update_metrics else None
+                    ),
+                    "mean_cost_signal": (
+                        float(update_metrics["mean_cost_signal"])
+                        if "mean_cost_signal" in update_metrics else None
+                    ),
                     "buffer_episodes": int(stage1_config.PPO_UPDATE_INTERVAL),
                     "parallel": _stage1_parallel_update_payload,
                 })
@@ -1217,26 +1309,40 @@ def run_stage1(workflow):
                     "stage1/cache_hit_rate": _cache_hit_rate,
                     "stage1/ppo_update_seconds": float(_stage1_ppo_update_seconds),
                 }
+                if is_safe_lagrangian:
+                    _stage1_tracker_metrics.update({
+                        "stage1/cost_value_loss": float(update_metrics["cost_value_loss"]),
+                        "stage1/cost_explained_variance": float(update_metrics["cost_explained_variance"]),
+                        "stage1/lagrange_lambda": float(update_metrics["lagrange_lambda"]),
+                        "stage1/lagrange_integral": float(update_metrics["lagrange_integral"]),
+                        "stage1/avg_cost_signal": float(update_metrics["mean_cost_signal"]),
+                    })
                 wandb_logger.log(_stage1_tracker_metrics, step=int(episode + 1))
                 swanlab_logger.log(_stage1_tracker_metrics, step=int(episode + 1))
-                _log_rounded_box(
-                    workflow.log,
-                    [
-                        f"回合（Episode） {episode + 1}",
-                        (
-                            f"平均奖励: {avg_reward:.4f}, 可行率: {window_feasible_rate:.1%}, "
-                            f"输出KL(T={stage1_kl_temperature:g}): {avg_output_kl:.6f} "
-                            f"(上限 {stage1_kl_threshold:.6f}), 价值损失: {value_loss:.4f}"
-                        ),
-                        (
-                            f"[PPO] 熵: {entropy:.4f}, Exact-KL: {update_metrics['exact_kl']:.5f}, "
-                            f"Clip: {update_metrics['clip_fraction']:.3f}, "
-                            f"EV: {update_metrics['explained_variance']:.3f}, "
-                            f"LR: {optimizer.param_groups[0]['lr']:.6f}, 熵系数: {current_entropy:.6f}, "
-                            f"更新: #{gtrxl_ppo_update_count}"
-                        ),
-                    ],
-                )
+                _update_box_lines = [
+                    f"回合（Episode） {episode + 1}",
+                    (
+                        f"平均奖励: {avg_reward:.4f}, 可行率: {window_feasible_rate:.1%}, "
+                        f"输出KL(T={stage1_kl_temperature:g}): {avg_output_kl:.6f} "
+                        f"(上限 {stage1_kl_threshold:.6f}), 价值损失: {value_loss:.4f}"
+                    ),
+                    (
+                        f"[PPO] 熵: {entropy:.4f}, Exact-KL: {update_metrics['exact_kl']:.5f}, "
+                        f"Clip: {update_metrics['clip_fraction']:.3f}, "
+                        f"EV: {update_metrics['explained_variance']:.3f}, "
+                        f"LR: {optimizer.param_groups[0]['lr']:.6f}, 熵系数: {current_entropy:.6f}, "
+                        f"更新: #{gtrxl_ppo_update_count}"
+                    ),
+                ]
+                if is_safe_lagrangian:
+                    _update_box_lines.append(
+                        f"[Safe-Lag] lambda: {update_metrics['lagrange_lambda']:.4f} "
+                        f"(I={update_metrics['lagrange_integral']:.4f}), "
+                        f"平均安全代价: {update_metrics['mean_cost_signal']:.4f}, "
+                        f"Cost-VL: {update_metrics['cost_value_loss']:.4f}, "
+                        f"Cost-EV: {update_metrics['cost_explained_variance']:.3f}"
+                    )
+                _log_rounded_box(workflow.log, _update_box_lines)
 
 
                 _stage1_reached_episode_cap = (
@@ -1330,12 +1436,7 @@ def run_stage1(workflow):
                     window_best_reward=window_best_reward,
                     window_best_cost=window_best_cost,
                     window_best_config=window_best_config,
-                    ev_runtime_state={
-                        "current_episode": int(workflow.current_episode),
-                        "return_normalizer_mean": float(workflow.return_normalizer.mean),
-                        "return_normalizer_var": float(workflow.return_normalizer.var),
-                        "return_normalizer_count": float(workflow.return_normalizer.count),
-                    },
+                    ev_runtime_state=_build_ev_runtime_state(),
                     stage1_prev_avg_reward=stage1_prev_avg_reward[0],
                     stage1_warnings=stage1_warnings,
                     dataset_protocol_hash=workflow.dataset_protocol_hash,
@@ -1379,12 +1480,7 @@ def run_stage1(workflow):
                     window_best_reward=window_best_reward,
                     window_best_cost=window_best_cost,
                     window_best_config=window_best_config,
-                    ev_runtime_state={
-                        "current_episode": int(workflow.current_episode),
-                        "return_normalizer_mean": float(workflow.return_normalizer.mean),
-                        "return_normalizer_var": float(workflow.return_normalizer.var),
-                        "return_normalizer_count": float(workflow.return_normalizer.count),
-                    },
+                    ev_runtime_state=_build_ev_runtime_state(),
                     stage1_prev_avg_reward=stage1_prev_avg_reward[0],
                     stage1_warnings=stage1_warnings,
                     dataset_protocol_hash=workflow.dataset_protocol_hash,
@@ -1475,18 +1571,14 @@ def run_stage1(workflow):
                 window_best_reward=window_best_reward,
                 window_best_cost=window_best_cost,
                 window_best_config=window_best_config,
-                ev_runtime_state={
-                    "current_episode": int(workflow.current_episode),
-                    "return_normalizer_mean": float(workflow.return_normalizer.mean),
-                    "return_normalizer_var": float(workflow.return_normalizer.var),
-                    "return_normalizer_count": float(workflow.return_normalizer.count),
-                },
+                ev_runtime_state=_build_ev_runtime_state(),
                 stage1_prev_avg_reward=stage1_prev_avg_reward[0],
                 stage1_warnings=stage1_warnings,
                 dataset_protocol_hash=workflow.dataset_protocol_hash,
                 structured_run_id=stage1_data_writer.run_id,
                 structured_jsonl_sizes=_stage1_structured_jsonl_sizes,
                 cuda_rng_role_registry=_stage1_cuda_rng_role_registry,
+                episode_output_kls=episode_output_kls,
             )
             workflow.log(f"  [完成] Stage-1 最终 checkpoint 已保存 → {stage1_checkpoint_path}")
         if workflow.run_output_dir:
@@ -1536,6 +1628,7 @@ def run_stage1(workflow):
                         "n_gtrxl_layers": int(stage1_config.GTRXL_N_LAYERS),
                         "d_ff": int(stage1_config.GTRXL_D_FF),
                         "dropout": float(stage1_config.GTRXL_DROPOUT),
+                        "enable_cost_critic": bool(is_safe_lagrangian),
                     },
                     "metadata": {
                         "trained_episodes": int(stage1_completed_episodes),

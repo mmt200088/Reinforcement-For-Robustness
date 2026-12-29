@@ -33,6 +33,7 @@ class TransformerOptEnv:
         kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
         prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
         num_metrics=2,
+        reward_mode=stage1_config.STAGE1_DEFAULT_REWARD_MODE,
     ):
         self.total_layers = int(total_layers)
         if self.total_layers < 1:
@@ -41,6 +42,8 @@ class TransformerOptEnv:
         self.baseline_loss, self.baseline_p, self.baseline_s = baseline_metrics
         self.evaluator = evaluator
         self.num_metrics = int(num_metrics)
+        # TEMPORARY A/B SWITCH: shrunk_cliff vs safe_lagrangian.
+        self.reward_mode = stage1_config.normalize_stage1_reward_mode(reward_mode)
 
         self.kl_temperature = float(kl_temperature)
         if self.kl_temperature <= 0.0:
@@ -63,6 +66,8 @@ class TransformerOptEnv:
         self.current_episode_metrics = None
         self.last_episode_feasible = False
         self.last_layer_rewards = []
+        self.last_layer_costs = []
+        self.last_episode_cost_signal = 0.0
         self.reset()
 
     def reset(self):
@@ -74,6 +79,8 @@ class TransformerOptEnv:
         self.current_episode_metrics = None
         self.last_episode_feasible = False
         self.last_layer_rewards = []
+        self.last_layer_costs = []
+        self.last_episode_cost_signal = 0.0
         return self._get_state()
 
     def _cost_ratio(self) -> float:
@@ -122,17 +129,27 @@ class TransformerOptEnv:
         if self.current_layer < self.total_layers:
             return self._get_state(), 0.0, False, info
 
-        layer_rewards, episode_reward, is_feasible = self._compute_terminal_rewards()
+        (
+            layer_rewards,
+            episode_reward,
+            layer_costs,
+            episode_cost_signal,
+            is_feasible,
+        ) = self._compute_terminal_rewards()
         self.last_episode_feasible = bool(is_feasible)
         self.last_layer_rewards = list(layer_rewards)
+        self.last_layer_costs = list(layer_costs)
+        self.last_episode_cost_signal = float(episode_cost_signal)
         info["feasible"] = bool(is_feasible)
         info["layer_rewards"] = list(layer_rewards)
         info["episode_reward"] = float(episode_reward)
+        info["layer_costs"] = list(layer_costs)
+        info["episode_cost_signal"] = float(episode_cost_signal)
         info["metrics"] = dict(self.current_episode_metrics)
         return self._get_state(), float(layer_rewards[-1]), True, info
 
     def _compute_terminal_rewards(self):
-        """Evaluate output temperature-KL fidelity and build per-layer rewards."""
+        """Evaluate output temperature-KL fidelity and build per-layer rewards (and costs)."""
         gelu_arr = np.array(self.gelu_config, dtype=int)
         softmax_arr = np.array(self.softmax_config, dtype=int)
         eval_out = self.evaluator.evaluate_model(gelu_arr, softmax_arr)
@@ -159,26 +176,45 @@ class TransformerOptEnv:
         }
 
         is_feasible = bool(output_kl <= self.kl_threshold)
-
-        if not is_feasible:
-            violation = max(
-                0.0,
-                (output_kl - self.kl_threshold) / max(self.kl_threshold, 1e-12),
-            )
-            terminal_penalty = -(
-                stage1_config.REWARD_INFEASIBLE_SCALE
-                * math.tanh(stage1_config.REWARD_INFEASIBLE_STEEPNESS * violation)
-            )
-            layer_rewards = [0.0] * (self.total_layers - 1) + [float(terminal_penalty)]
-            return layer_rewards, float(terminal_penalty), False
+        denom = max(self.kl_threshold, 1e-12)
+        violation_signed = (output_kl - self.kl_threshold) / denom
+        violation_pos = max(0.0, violation_signed)
 
         max_saving_total = max(
             self.total_layers * (self.max_gelu_cost - self.min_gelu_cost),
             1e-8,
         )
-        layer_rewards = [
+        saving_layer_rewards = [
             float((self.max_gelu_cost - float(stage1_config.GELU_COST[g])) / max_saving_total)
             for g in self.gelu_config
         ]
-        episode_reward = float(sum(layer_rewards))
-        return layer_rewards, episode_reward, True
+
+        # TEMPORARY A/B SWITCH: Route B (Safe-RLHF decoupled Reward + smooth KL Cost).
+        if self.reward_mode == stage1_config.STAGE1_REWARD_MODE_SAFE_LAGRANGIAN:
+            episode_reward = float(sum(saving_layer_rewards))
+            terminal_cost = float(
+                violation_signed
+                + 0.5
+                * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
+                * (violation_pos ** 2)
+            )
+            layer_costs = [0.0] * (self.total_layers - 1) + [terminal_cost]
+            return (
+                saving_layer_rewards,
+                episode_reward,
+                layer_costs,
+                terminal_cost,
+                is_feasible,
+            )
+
+        zero_costs = [0.0] * self.total_layers
+        if not is_feasible:
+            terminal_penalty = -(
+                stage1_config.REWARD_INFEASIBLE_SCALE
+                * math.tanh(stage1_config.REWARD_INFEASIBLE_STEEPNESS * violation_pos)
+            )
+            layer_rewards = [0.0] * (self.total_layers - 1) + [float(terminal_penalty)]
+            return layer_rewards, float(terminal_penalty), zero_costs, 0.0, False
+
+        episode_reward = float(sum(saving_layer_rewards))
+        return saving_layer_rewards, episode_reward, zero_costs, 0.0, True

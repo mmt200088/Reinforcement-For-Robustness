@@ -42,6 +42,7 @@ Stage 1 PPO:
   --stage1-kl-temperature FLOAT
   --stage1-prob-tolerance FLOAT
   --stage1-kl-threshold FLOAT
+  --stage1-reward-mode shrunk_cliff|safe_lagrangian
   --stage1-accuracy-tolerance FLOAT
   --stage1-rl-devices auto|DEVICE_LIST
   --wandb-project NAME
@@ -228,6 +229,7 @@ STAGE1_CALIB_SIZE="512"
 STAGE1_KL_TEMPERATURE="2.0"
 STAGE1_PROB_TOLERANCE="0.015"
 STAGE1_KL_THRESHOLD=""
+STAGE1_REWARD_MODE="shrunk_cliff"
 STAGE1_ACCURACY_TOLERANCE="0.001"
 STAGE1_RL_DEVICES=""
 WANDB_PROJECT_ARG=""
@@ -306,6 +308,7 @@ while [ "$#" -gt 0 ]; do
     --stage1-kl-temperature) require_value "$@"; STAGE1_KL_TEMPERATURE="$2"; shift 2 ;;
     --stage1-prob-tolerance) require_value "$@"; STAGE1_PROB_TOLERANCE="$2"; shift 2 ;;
     --stage1-kl-threshold) require_value "$@"; STAGE1_KL_THRESHOLD="$2"; shift 2 ;;
+    --stage1-reward-mode) require_value "$@"; STAGE1_REWARD_MODE="$2"; shift 2 ;;
     --stage1-accuracy-tolerance) require_value "$@"; STAGE1_ACCURACY_TOLERANCE="$2"; shift 2 ;;
     --stage1-rl-devices) require_value "$@"; STAGE1_RL_DEVICES="$2"; shift 2 ;;
     --wandb-project) require_value "$@"; WANDB_PROJECT_ARG="$2"; shift 2 ;;
@@ -362,10 +365,12 @@ DATASET="$(lowercase "$DATASET")"
 MODEL_TYPE="$(lowercase "$MODEL_TYPE")"
 MODE="$(lowercase "$MODE")"
 ELASTIC_GPU_MODE="$(lowercase "$ELASTIC_GPU_MODE")"
+STAGE1_REWARD_MODE="$(lowercase "$STAGE1_REWARD_MODE")"
 
 case "$DATASET" in mrpc|rte|sst2) ;; *) fail "unsupported dataset: $DATASET" ;; esac
 case "$MODEL_TYPE" in bert-base|bert-large) ;; *) fail "unsupported model type: $MODEL_TYPE" ;; esac
 case "$ELASTIC_GPU_MODE" in auto|off) ;; *) fail "elastic GPU mode must be auto or off" ;; esac
+case "$STAGE1_REWARD_MODE" in shrunk_cliff|safe_lagrangian) ;; *) fail "stage1 reward mode must be shrunk_cliff or safe_lagrangian" ;; esac
 
 for value in "$BATCH_SIZE" "$STAGE2_INFERENCE_BATCH_SIZE" "$PPO_UPDATE_INTERVAL" "$STAGE1_CALIB_SIZE" "$STAGE2_ROLLOUT_SIZE" "$STAGE2_SAVE_INTERVAL" "$STAGE2_EVAL_INTERVAL" "$STAGE2_K_TRIALS" "$STAGE2_PROBE_SIZE" "$ELASTIC_GPU_MAX_RESTARTS" "$BO_STAGE1_NO_IMPROVEMENT" "$BO_STAGE2_NO_IMPROVEMENT" "$GREEDY_STAGE1_NO_IMPROVEMENT_ROUNDS" "$GREEDY_STAGE2_NO_IMPROVEMENT_ROUNDS" "$GA_STAGE1_GENERATIONS" "$GA_STAGE2_GENERATIONS"; do
   is_positive_integer "$value" || fail "expected a positive integer, got: $value"
@@ -459,6 +464,9 @@ if [ "$ALGORITHM" = "rl" ] && [ "$MODE" = "stage1-only" ]; then
   else
     CONSTRAINT_SLUG="s1kl_t${STAGE1_KL_TEMPERATURE}_d${STAGE1_PROB_TOLERANCE}_n${STAGE1_CALIB_SIZE}"
   fi
+  if [ "$STAGE1_REWARD_MODE" != "shrunk_cliff" ]; then
+    CONSTRAINT_SLUG="${CONSTRAINT_SLUG}_${STAGE1_REWARD_MODE}"
+  fi
 else
   CONSTRAINT_SLUG="s1t${STAGE1_ACCURACY_TOLERANCE}_s2t${STAGE2_LIMIT_TOLERANCE}_s2st${STABILITY_VALUE}"
 fi
@@ -539,6 +547,7 @@ CMD=(
   --stage1_calib_size "$STAGE1_CALIB_SIZE"
   --stage1_kl_temperature "$STAGE1_KL_TEMPERATURE"
   --stage1_prob_tolerance "$STAGE1_PROB_TOLERANCE"
+  --stage1_reward_mode "$STAGE1_REWARD_MODE"
   --stage2_limit_tolerance "$STAGE2_LIMIT_TOLERANCE"
   --stage2_stability_tolerance "$STAGE2_STABILITY_TOLERANCE"
   --stage2_stability_multiplier "$STAGE2_STABILITY_MULTIPLIER"

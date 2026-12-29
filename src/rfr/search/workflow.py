@@ -145,6 +145,7 @@ class SearchWorkflow(TrainerCallback):
                  stage1_kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
                  stage1_prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
                  stage1_kl_threshold=None,
+                 stage1_reward_mode=stage1_config.STAGE1_DEFAULT_REWARD_MODE,
                  stage2_limit_tolerance=None,
                  stage2_stability_tolerance=None,
                  stage2_stability_multiplier=2.0,
@@ -302,6 +303,10 @@ class SearchWorkflow(TrainerCallback):
             if self.stage1_kl_threshold <= 0.0:
                 raise ValueError(f"stage1_kl_threshold must be positive, got {stage1_kl_threshold!r}")
             self.stage1_kl_threshold_mode = "direct"
+        # TEMPORARY A/B SWITCH: shrunk_cliff vs safe_lagrangian.
+        self.stage1_reward_mode = stage1_config.normalize_stage1_reward_mode(
+            stage1_reward_mode
+        )
 
         self._prepare_rl_datasets(
             train_data=train_data,
@@ -438,6 +443,9 @@ class SearchWorkflow(TrainerCallback):
         self.swanlab_mode = str(swanlab_mode or "").strip()
 
         self.return_normalizer = RunningMeanStd()
+        self.cost_return_normalizer = RunningMeanStd()
+        self.lagrange_integral = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT)
+        self.lagrange_lambda = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT)
 
 
         self.stage1_best_config_input_path = str(
@@ -1759,6 +1767,9 @@ class SearchWorkflow(TrainerCallback):
         else:
             self.current_lr = self.stage1_ppo_lr_initial
         self.return_normalizer = RunningMeanStd()
+        self.cost_return_normalizer = RunningMeanStd()
+        self.lagrange_integral = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT)
+        self.lagrange_lambda = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT)
 
     def _get_stage1_resume_checkpoint_path(self):
         """Resolve the checkpoint path used for Stage 1 resume."""

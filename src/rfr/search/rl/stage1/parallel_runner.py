@@ -86,10 +86,13 @@ class EpisodeRollout:
     softmax_config: List[int]
     episode_output_kl: float = 0.0
     final_config_metrics: Optional[Dict[str, float]] = None
+    costs: Optional[List[float]] = None
+    cost_values: Optional[List[float]] = None
+    episode_cost_signal: float = 0.0
 
     def to_buffer_dict(self) -> Dict[str, Any]:
         """Return a dict shaped like ``RecurrentRolloutBuffer._current``."""
-        return {
+        payload: Dict[str, Any] = {
             "cont_features": list(self.cont_features),
             "layer_indices": list(self.layer_indices),
             "prev_g_actions": list(self.prev_g_actions),
@@ -100,6 +103,11 @@ class EpisodeRollout:
             "values": list(self.values),
             "dones": list(self.dones),
         }
+        if self.costs is not None:
+            payload["costs"] = list(self.costs)
+        if self.cost_values is not None:
+            payload["cost_values"] = list(self.cost_values)
+        return payload
 
 
 @dataclass
@@ -427,7 +435,7 @@ class Stage1ParallelRunner:
 
 
         sig = hashlib.sha1(
-            repr([(r.actions_g, r.rewards) for r in flat]).encode("utf-8")
+            repr([(r.actions_g, r.rewards, r.costs) for r in flat]).encode("utf-8")
         ).hexdigest()[:16]
         self._log(f"[stage1-rollout] window={window_idx} episodes={len(flat)} rollout_sig={sig}")
 

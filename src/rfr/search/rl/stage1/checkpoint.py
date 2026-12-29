@@ -213,6 +213,7 @@ def load_stage1_rl_checkpoint(
     device="cuda",
     *,
     expected_dataset_protocol_hash,
+    expected_reward_mode=None,
 ):
     """Load a Stage-1 RL checkpoint and return the restored state."""
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -228,6 +229,14 @@ def load_stage1_rl_checkpoint(
         expected_hash=expected_dataset_protocol_hash,
         artifact="Stage-1 checkpoint",
     )
+    if expected_reward_mode is not None:
+        _ev_rt = checkpoint.get("ev_runtime_state") or {}
+        saved_mode = str(_ev_rt.get("stage1_reward_mode", "shrunk_cliff"))
+        if saved_mode != str(expected_reward_mode):
+            raise RuntimeError(
+                f"Stage-1 checkpoint reward_mode {saved_mode!r} does not match "
+                f"requested mode {expected_reward_mode!r}; please start with --fresh."
+            )
     gtrxl_net.load_state_dict(checkpoint["gtrxl_net_state_dict"])
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     _np_keys = ["gelu", "softmax"]

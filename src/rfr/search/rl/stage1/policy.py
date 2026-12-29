@@ -126,11 +126,13 @@ class GTrXLStrategyNetwork(nn.Module):
         n_gtrxl_layers=stage1_config.GTRXL_N_LAYERS,
         d_ff=stage1_config.GTRXL_D_FF,
         dropout=stage1_config.GTRXL_DROPOUT,
+        enable_cost_critic=False,
     ):
         super().__init__()
         self.num_layers = int(num_layers)
         self.d_model = int(d_model)
         self.num_actions = int(stage1_config.NUM_GELU_ACTIONS)
+        self.enable_cost_critic = bool(enable_cost_critic)
 
         self.embed_layer_idx = nn.Embedding(
             self.num_layers, stage1_config.POLICY_POSITION_DIM
@@ -175,6 +177,16 @@ class GTrXLStrategyNetwork(nn.Module):
             nn.Tanh(),
             nn.Linear(64, 1),
         )
+        # TEMPORARY A/B SWITCH (Route B): optional decoupled KL safety cost critic head.
+        self.cost_critic_head = (
+            nn.Sequential(
+                nn.Linear(self.d_model, 64),
+                nn.Tanh(),
+                nn.Linear(64, 1),
+            )
+            if self.enable_cost_critic
+            else None
+        )
 
         self._initialize_weights()
         self._causal_mask_cache = {}
@@ -200,6 +212,13 @@ class GTrXLStrategyNetwork(nn.Module):
                 nn.init.orthogonal_(p)
             nn.init.orthogonal_(block.attn.out_proj.weight)
             for layer in block.ff:
+                if isinstance(layer, nn.Linear):
+                    nn.init.orthogonal_(layer.weight, gain=np.sqrt(2))
+                    if layer.bias is not None:
+                        nn.init.constant_(layer.bias, 0.0)
+
+        if self.cost_critic_head is not None:
+            for layer in self.cost_critic_head:
                 if isinstance(layer, nn.Linear):
                     nn.init.orthogonal_(layer.weight, gain=np.sqrt(2))
                     if layer.bias is not None:
@@ -231,6 +250,7 @@ class GTrXLStrategyNetwork(nn.Module):
         layer_indices,
         prev_g_actions,
         key_padding_mask=None,
+        return_cost_value=False,
     ):
         tokens = self._build_tokens(cont_features, layer_indices, prev_g_actions)
         seq_len = tokens.size(1)
@@ -244,6 +264,14 @@ class GTrXLStrategyNetwork(nn.Module):
         actor_feat = self.actor_head(x)
         logits_g = self.head_g(actor_feat)
         values = self.critic_head(x).squeeze(-1)
+        if return_cost_value:
+            if self.cost_critic_head is None:
+                raise RuntimeError(
+                    "cost_critic_head is disabled; construct GTrXLStrategyNetwork "
+                    "with enable_cost_critic=True for safe_lagrangian mode"
+                )
+            cost_values = self.cost_critic_head(x).squeeze(-1)
+            return logits_g, values, cost_values
         return logits_g, values
 
     def get_action_and_logprob(
@@ -254,13 +282,25 @@ class GTrXLStrategyNetwork(nn.Module):
         return_logits=False,
         generator=None,
         key_padding_mask=None,
+        return_cost_value=False,
     ):
-        logits_g, values = self.forward(
-            cont_features,
-            layer_indices,
-            prev_g_actions,
-            key_padding_mask=key_padding_mask,
-        )
+        if return_cost_value:
+            logits_g, values, cost_values = self.forward(
+                cont_features,
+                layer_indices,
+                prev_g_actions,
+                key_padding_mask=key_padding_mask,
+                return_cost_value=True,
+            )
+            cval = cost_values[:, -1].squeeze(0)
+        else:
+            logits_g, values = self.forward(
+                cont_features,
+                layer_indices,
+                prev_g_actions,
+                key_padding_mask=key_padding_mask,
+            )
+            cval = None
 
         lg = logits_g[:, -1, :].squeeze(0)
         val = values[:, -1].squeeze(0)
@@ -274,6 +314,10 @@ class GTrXLStrategyNetwork(nn.Module):
             action_g = dist_g.sample()
         logprob = dist_g.log_prob(action_g)
 
+        if return_cost_value:
+            if return_logits:
+                return action_g, logprob, val, cval, lg
+            return action_g, logprob, val, cval
         if return_logits:
             return action_g, logprob, val, lg
         return action_g, logprob, val
@@ -285,15 +329,29 @@ class GTrXLStrategyNetwork(nn.Module):
         prev_g_actions,
         actions_g,
         return_logits=False,
+        return_cost_value=False,
     ):
-        logits_g, values = self.forward(
-            cont_features,
-            layer_indices,
-            prev_g_actions,
-        )
+        if return_cost_value:
+            logits_g, values, cost_values = self.forward(
+                cont_features,
+                layer_indices,
+                prev_g_actions,
+                return_cost_value=True,
+            )
+        else:
+            logits_g, values = self.forward(
+                cont_features,
+                layer_indices,
+                prev_g_actions,
+            )
+            cost_values = None
         dist_g = Categorical(logits=logits_g)
         logprobs = dist_g.log_prob(actions_g)
         entropy = dist_g.entropy()
+        if return_cost_value:
+            if return_logits:
+                return logprobs, entropy, values, cost_values, logits_g
+            return logprobs, entropy, values, cost_values
         if return_logits:
             return logprobs, entropy, values, logits_g
         return logprobs, entropy, values
