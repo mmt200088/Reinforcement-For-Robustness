@@ -44,33 +44,8 @@ PPO_ENTROPY_START = 0.02
 PPO_ENTROPY_END = 0.001
 
 
-REWARD_INFEASIBLE_SCALE = 1.0
-REWARD_INFEASIBLE_STEEPNESS = 1.0
-
-# TEMPORARY A/B SWITCH: remove losing mode and this switch once GPU A/B winner is chosen.
-STAGE1_REWARD_MODE_SHRUNK_CLIFF = "shrunk_cliff"
-STAGE1_REWARD_MODE_SAFE_LAGRANGIAN = "safe_lagrangian"
-STAGE1_REWARD_MODES = (
-    STAGE1_REWARD_MODE_SHRUNK_CLIFF,
-    STAGE1_REWARD_MODE_SAFE_LAGRANGIAN,
-)
-STAGE1_DEFAULT_REWARD_MODE = STAGE1_REWARD_MODE_SHRUNK_CLIFF
-
-
-def normalize_stage1_reward_mode(raw_mode) -> str:
-    """Validate and normalize the temporary Stage-1 reward/CMDP mode."""
-    if raw_mode is None or str(raw_mode).strip() == "":
-        return STAGE1_DEFAULT_REWARD_MODE
-    mode = str(raw_mode).strip().lower().replace("-", "_")
-    if mode not in STAGE1_REWARD_MODES:
-        raise ValueError(
-            f"stage1_reward_mode must be one of {STAGE1_REWARD_MODES}, got {raw_mode!r}"
-        )
-    return mode
-
-
-# Route B (Safe-RLHF ICLR 2024 + PI-Lagrangian Stooke ICML 2020) parameters,
-# grounded in real server BERT-base MRPC/RTE/SST-2 profiling (shadow price lambda* ~ 0.15-0.45).
+# Safe-RLHF (ICLR 2024) decoupled dual-critic + anti-windup PI-Lagrangian (Stooke ICML 2020)
+# parameters, validated across BERT-base MRPC / RTE / SST-2.
 PPO_COST_VALUE_COEF = 0.5
 SAFE_LAGRANGIAN_COST_QUAD_RHO = 0.5
 SAFE_LAGRANGIAN_COST_LIMIT = 0.0

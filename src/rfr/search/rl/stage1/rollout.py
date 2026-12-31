@@ -180,8 +180,8 @@ class RecurrentRolloutBuffer:
     def num_episodes(self):
         return len(self.episodes)
 
-    def get_batch(self, device, include_cost=False):
-        """Stack buffered episodes into device-ready tensors."""
+    def get_batch(self, device):
+        """Stack buffered episodes into device-ready tensors (including costs and cost values)."""
         cont_features_np, logprobs, values = _pack_recurrent_rollout_tensor_arrays(
             self.episodes,
             device,
@@ -202,37 +202,22 @@ class RecurrentRolloutBuffer:
         rewards = torch.from_numpy(rewards_np).to(device)
         dones = torch.from_numpy(dones_np).to(device)
         old_logits = torch.from_numpy(old_logits_np).to(device)
-
-        if include_cost:
-            costs_np = np.asarray(
-                [
-                    ep["costs"]
-                    if ep.get("costs") is not None
-                    else [0.0] * len(ep["rewards"])
-                    for ep in self.episodes
-                ],
-                dtype=np.float32,
+        costs_np = np.asarray(
+            [
+                ep["costs"]
+                if ep.get("costs") is not None
+                else [0.0] * len(ep["rewards"])
+                for ep in self.episodes
+            ],
+            dtype=np.float32,
+        )
+        costs = torch.from_numpy(costs_np).to(device)
+        if all(ep.get("cost_values") is not None for ep in self.episodes):
+            cost_values = _stage1_scalar_episode_values_to_tensor(
+                self.episodes, "cost_values", device
             )
-            costs = torch.from_numpy(costs_np).to(device)
-            if all(ep.get("cost_values") is not None for ep in self.episodes):
-                cost_values = _stage1_scalar_episode_values_to_tensor(
-                    self.episodes, "cost_values", device
-                )
-            else:
-                cost_values = torch.zeros_like(values)
-            return (
-                cont_features,
-                layer_indices,
-                prev_g_actions,
-                actions_g,
-                logprobs,
-                old_logits,
-                rewards,
-                values,
-                dones,
-                costs,
-                cost_values,
-            )
+        else:
+            cost_values = torch.zeros_like(values)
 
         return (
             cont_features,
@@ -244,4 +229,6 @@ class RecurrentRolloutBuffer:
             rewards,
             values,
             dones,
+            costs,
+            cost_values,
         )

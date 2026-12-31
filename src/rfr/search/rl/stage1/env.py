@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import numpy as np
 from rfr.search.rl.stage1 import config as stage1_config
 
@@ -10,17 +9,13 @@ from rfr.search.rl.stage1 import config as stage1_config
 class TransformerOptEnv:
     """Autoregressive layer-by-layer GELU search environment (Softmax fixed at 6).
 
-    Intermediate steps return reward 0.0 so infeasible episodes never receive
-    myopic cost bribes. Once all layers are chosen and BERT is evaluated on the
-    unlabeled calibration split, feasibility is determined purely by whether
-    the temperature-softened output KL divergence against plaintext BERT stays
-    within ``kl_threshold`` (derived from Pinsker's inequality ``2 * delta^2``).
-
-    Infeasible episodes receive a smooth bounded negative terminal reward
-    ``[0, ..., 0, R_infeasible]`` in ``(-1.0, 0.0)``. Feasible episodes
-    redistribute each layer's normalized cost saving back to its own step so
-    the episode total lies cleanly in ``[0.0, 1.0]`` without an artificial
-    boundary base cliff.
+    Uses the Safe-RLHF decoupled CMDP formulation:
+    - Per-layer cost-saving rewards ``r_t = (3 - cost(g_t)) / (2 * L)`` are
+      always credited for every episode (total in ``[0.0, 1.0]``, zero cliff).
+    - Terminal safety cost ``c_{L-1} = v + 0.5 * rho * max(0, v)^2`` measures
+      the C^1-smooth relative output temperature-KL deviation
+      ``v = (output_kl - kl_threshold) / kl_threshold`` against plaintext BERT
+      on the unlabeled calibration split.
     """
 
     def __init__(
@@ -33,7 +28,6 @@ class TransformerOptEnv:
         kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
         prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
         num_metrics=2,
-        reward_mode=stage1_config.STAGE1_DEFAULT_REWARD_MODE,
     ):
         self.total_layers = int(total_layers)
         if self.total_layers < 1:
@@ -42,8 +36,6 @@ class TransformerOptEnv:
         self.baseline_loss, self.baseline_p, self.baseline_s = baseline_metrics
         self.evaluator = evaluator
         self.num_metrics = int(num_metrics)
-        # TEMPORARY A/B SWITCH: shrunk_cliff vs safe_lagrangian.
-        self.reward_mode = stage1_config.normalize_stage1_reward_mode(reward_mode)
 
         self.kl_temperature = float(kl_temperature)
         if self.kl_temperature <= 0.0:
@@ -189,32 +181,18 @@ class TransformerOptEnv:
             for g in self.gelu_config
         ]
 
-        # TEMPORARY A/B SWITCH: Route B (Safe-RLHF decoupled Reward + smooth KL Cost).
-        if self.reward_mode == stage1_config.STAGE1_REWARD_MODE_SAFE_LAGRANGIAN:
-            episode_reward = float(sum(saving_layer_rewards))
-            terminal_cost = float(
-                violation_signed
-                + 0.5
-                * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
-                * (violation_pos ** 2)
-            )
-            layer_costs = [0.0] * (self.total_layers - 1) + [terminal_cost]
-            return (
-                saving_layer_rewards,
-                episode_reward,
-                layer_costs,
-                terminal_cost,
-                is_feasible,
-            )
-
-        zero_costs = [0.0] * self.total_layers
-        if not is_feasible:
-            terminal_penalty = -(
-                stage1_config.REWARD_INFEASIBLE_SCALE
-                * math.tanh(stage1_config.REWARD_INFEASIBLE_STEEPNESS * violation_pos)
-            )
-            layer_rewards = [0.0] * (self.total_layers - 1) + [float(terminal_penalty)]
-            return layer_rewards, float(terminal_penalty), zero_costs, 0.0, False
-
         episode_reward = float(sum(saving_layer_rewards))
-        return saving_layer_rewards, episode_reward, zero_costs, 0.0, True
+        terminal_cost = float(
+            violation_signed
+            + 0.5
+            * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
+            * (violation_pos ** 2)
+        )
+        layer_costs = [0.0] * (self.total_layers - 1) + [terminal_cost]
+        return (
+            saving_layer_rewards,
+            episode_reward,
+            layer_costs,
+            terminal_cost,
+            is_feasible,
+        )

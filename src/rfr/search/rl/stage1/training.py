@@ -60,7 +60,7 @@ def ppo_update_gtrxl(
     entropy_coef=None,
     ppo_update_step=0,
 ):
-    """Run one standard PPO-Clip update with exact analytical KL early stopping."""
+    """Run one Safe-Lagrangian dual-critic PPO-Clip update with exact analytical KL early stopping."""
     if entropy_coef is None:
         entropy_coef = workflow.get_current_entropy_coef()
     entropy_coef = float(entropy_coef)
@@ -73,39 +73,25 @@ def ppo_update_gtrxl(
     perm_generator = torch.Generator(device=device)
     perm_generator.manual_seed(_u_seed)
 
-    use_safe_lagrangian = bool(getattr(gtrxl_net, "enable_cost_critic", False))
+    from rfr.search.rl.stage1.policy import RunningMeanStd
 
-    if use_safe_lagrangian:
-        (
-            cont_features,
-            layer_indices,
-            prev_g_actions,
-            actions_g,
-            old_logprobs,
-            old_logits,
-            rewards,
-            values,
-            dones,
-            costs,
-            cost_values,
-        ) = buffer.get_batch(device, include_cost=True)
-    else:
-        (
-            cont_features,
-            layer_indices,
-            prev_g_actions,
-            actions_g,
-            old_logprobs,
-            old_logits,
-            rewards,
-            values,
-            dones,
-        ) = buffer.get_batch(device)
-        costs = None
-        cost_values = None
+    (
+        cont_features,
+        layer_indices,
+        prev_g_actions,
+        actions_g,
+        old_logprobs,
+        old_logits,
+        rewards,
+        values,
+        dones,
+        costs,
+        cost_values,
+    ) = buffer.get_batch(device)
 
     n_eps = cont_features.size(0)
     adv_r, returns = compute_gae_batch(workflow, rewards, values, dones)
+    adv_c, cost_returns = compute_gae_batch(workflow, costs, cost_values, dones)
 
     with torch.no_grad():
         ret_var = returns.reshape(-1).var(unbiased=False)
@@ -115,80 +101,54 @@ def ppo_update_gtrxl(
             )
         else:
             ev_pre = 0.0
-
-    cost_ev_pre = None
-    lagrange_lambda = None
-    lagrange_integral = None
-    mean_cost_signal = None
-    cost_returns_normalized = None
-    cost_values_normalized = None
-
-    if use_safe_lagrangian:
-        from rfr.search.rl.stage1.policy import RunningMeanStd
-
-        adv_c, cost_returns = compute_gae_batch(workflow, costs, cost_values, dones)
-        with torch.no_grad():
-            cret_var = cost_returns.reshape(-1).var(unbiased=False)
-            if float(cret_var.item()) > 1e-12:
-                cost_ev_pre = float(
-                    (
-                        1.0
-                        - (cost_returns - cost_values).reshape(-1).var(unbiased=False)
-                        / cret_var
-                    ).item()
-                )
-            else:
-                cost_ev_pre = 0.0
-            mean_cost_signal = float(costs.sum(dim=1).mean().item())
-
-        # PI-Lagrangian dual update with symmetric integral anti-windup (Stooke et al., ICML 2020)
-        cost_error = mean_cost_signal - float(stage1_config.SAFE_LAGRANGIAN_COST_LIMIT)
-        integral_error = float(
-            np.clip(
-                cost_error,
-                -float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
-                float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
+        cret_var = cost_returns.reshape(-1).var(unbiased=False)
+        if float(cret_var.item()) > 1e-12:
+            cost_ev_pre = float(
+                (
+                    1.0
+                    - (cost_returns - cost_values).reshape(-1).var(unbiased=False)
+                    / cret_var
+                ).item()
             )
-        )
-        prev_integral = float(
-            getattr(
-                workflow,
-                "lagrange_integral",
-                stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT,
-            )
-        )
-        lagrange_integral = float(
-            np.clip(
-                prev_integral + float(stage1_config.SAFE_LAGRANGIAN_KI) * integral_error,
-                0.0,
-                float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
-            )
-        )
-        lagrange_lambda = float(
-            np.clip(
-                lagrange_integral + float(stage1_config.SAFE_LAGRANGIAN_KP) * cost_error,
-                0.0,
-                float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
-            )
-        )
-        workflow.lagrange_integral = lagrange_integral
-        workflow.lagrange_lambda = lagrange_lambda
+        else:
+            cost_ev_pre = 0.0
+        mean_cost_signal = float(costs.sum(dim=1).mean().item())
 
-        # Combine raw GAE advantages BEFORE standardization to preserve exact KKT shadow price.
-        advantages = adv_r - lagrange_lambda * adv_c
-
-        if getattr(workflow, "cost_return_normalizer", None) is None:
-            workflow.cost_return_normalizer = RunningMeanStd()
-        workflow.cost_return_normalizer.update(cost_returns)
-        cost_returns_normalized = workflow.cost_return_normalizer.normalize(cost_returns).to(
-            device=device, dtype=torch.float32
+    # PI-Lagrangian dual update with symmetric integral anti-windup (Stooke et al., ICML 2020)
+    cost_error = mean_cost_signal - float(stage1_config.SAFE_LAGRANGIAN_COST_LIMIT)
+    integral_error = float(
+        np.clip(
+            cost_error,
+            -float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
+            float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
         )
-        cost_values_normalized = workflow.cost_return_normalizer.normalize(cost_values).to(
-            device=device, dtype=torch.float32
+    )
+    prev_integral = float(
+        getattr(
+            workflow,
+            "lagrange_integral",
+            stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT,
         )
-    else:
-        advantages = adv_r
+    )
+    lagrange_integral = float(
+        np.clip(
+            prev_integral + float(stage1_config.SAFE_LAGRANGIAN_KI) * integral_error,
+            0.0,
+            float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
+        )
+    )
+    lagrange_lambda = float(
+        np.clip(
+            lagrange_integral + float(stage1_config.SAFE_LAGRANGIAN_KP) * cost_error,
+            0.0,
+            float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
+        )
+    )
+    workflow.lagrange_integral = lagrange_integral
+    workflow.lagrange_lambda = lagrange_lambda
 
+    # Combine raw GAE advantages BEFORE standardization to preserve exact KKT shadow price.
+    advantages = adv_r - lagrange_lambda * adv_c
     adv_flat = advantages.reshape(-1)
     adv_std = adv_flat.std(unbiased=False)
     if float(adv_std.item()) > 1e-8:
@@ -199,6 +159,15 @@ def ppo_update_gtrxl(
         device=device, dtype=torch.float32
     )
     values_normalized = workflow.return_normalizer.normalize(values).to(
+        device=device, dtype=torch.float32
+    )
+    if getattr(workflow, "cost_return_normalizer", None) is None:
+        workflow.cost_return_normalizer = RunningMeanStd()
+    workflow.cost_return_normalizer.update(cost_returns)
+    cost_returns_normalized = workflow.cost_return_normalizer.normalize(cost_returns).to(
+        device=device, dtype=torch.float32
+    )
+    cost_values_normalized = workflow.cost_return_normalizer.normalize(cost_values).to(
         device=device, dtype=torch.float32
     )
 
@@ -238,30 +207,19 @@ def ppo_update_gtrxl(
                 mb_ret = returns_normalized[mb_idx]
                 mb_old_val = values_normalized[mb_idx]
 
-                if use_safe_lagrangian:
-                    (
-                        new_logprobs,
-                        entropy,
-                        new_values_raw,
-                        new_cost_values_raw,
-                        new_logits,
-                    ) = gtrxl_net.evaluate_actions(
-                        mb_cont,
-                        mb_layer,
-                        mb_prev_g,
-                        mb_act_g,
-                        return_logits=True,
-                        return_cost_value=True,
-                    )
-                else:
-                    new_logprobs, entropy, new_values_raw, new_logits = gtrxl_net.evaluate_actions(
-                        mb_cont,
-                        mb_layer,
-                        mb_prev_g,
-                        mb_act_g,
-                        return_logits=True,
-                    )
-                    new_cost_values_raw = None
+                (
+                    new_logprobs,
+                    entropy,
+                    new_values_raw,
+                    new_cost_values_raw,
+                    new_logits,
+                ) = gtrxl_net.evaluate_actions(
+                    mb_cont,
+                    mb_layer,
+                    mb_prev_g,
+                    mb_act_g,
+                    return_logits=True,
+                )
 
                 new_logprobs_flat = new_logprobs.reshape(-1)
                 entropy_flat = entropy.reshape(-1)
@@ -293,34 +251,27 @@ def ppo_update_gtrxl(
                 vl_clipped = huber_loss_fn(value_clipped, mb_ret_flat)
                 value_loss = torch.max(vl_unclipped, vl_clipped).mean()
 
+                mb_cost_ret_flat = cost_returns_normalized[mb_idx].reshape(-1)
+                mb_old_cval_flat = cost_values_normalized[mb_idx].reshape(-1)
+                new_cval_norm = workflow.cost_return_normalizer.normalize(
+                    new_cost_values_raw.reshape(-1)
+                )
+                cval_clipped = mb_old_cval_flat + torch.clamp(
+                    new_cval_norm - mb_old_cval_flat,
+                    -stage1_config.VALUE_CLIP_RANGE,
+                    stage1_config.VALUE_CLIP_RANGE,
+                )
+                cvl_unclipped = huber_loss_fn(new_cval_norm, mb_cost_ret_flat)
+                cvl_clipped = huber_loss_fn(cval_clipped, mb_cost_ret_flat)
+                cost_value_loss = torch.max(cvl_unclipped, cvl_clipped).mean()
+
                 mean_entropy = entropy_flat.mean()
-                if use_safe_lagrangian:
-                    mb_cost_ret_flat = cost_returns_normalized[mb_idx].reshape(-1)
-                    mb_old_cval_flat = cost_values_normalized[mb_idx].reshape(-1)
-                    new_cval_norm = workflow.cost_return_normalizer.normalize(
-                        new_cost_values_raw.reshape(-1)
-                    )
-                    cval_clipped = mb_old_cval_flat + torch.clamp(
-                        new_cval_norm - mb_old_cval_flat,
-                        -stage1_config.VALUE_CLIP_RANGE,
-                        stage1_config.VALUE_CLIP_RANGE,
-                    )
-                    cvl_unclipped = huber_loss_fn(new_cval_norm, mb_cost_ret_flat)
-                    cvl_clipped = huber_loss_fn(cval_clipped, mb_cost_ret_flat)
-                    cost_value_loss = torch.max(cvl_unclipped, cvl_clipped).mean()
-                    loss = (
-                        policy_loss
-                        + stage1_config.PPO_VALUE_COEF * value_loss
-                        + stage1_config.PPO_COST_VALUE_COEF * cost_value_loss
-                        - entropy_coef * mean_entropy
-                    )
-                else:
-                    cost_value_loss = None
-                    loss = (
-                        policy_loss
-                        + stage1_config.PPO_VALUE_COEF * value_loss
-                        - entropy_coef * mean_entropy
-                    )
+                loss = (
+                    policy_loss
+                    + stage1_config.PPO_VALUE_COEF * value_loss
+                    + stage1_config.PPO_COST_VALUE_COEF * cost_value_loss
+                    - entropy_coef * mean_entropy
+                )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -342,8 +293,7 @@ def ppo_update_gtrxl(
                 epoch_kl_count += 1
                 policy_loss_sum += policy_loss.detach()
                 value_loss_sum += value_loss.detach()
-                if cost_value_loss is not None:
-                    cost_value_loss_sum += cost_value_loss.detach()
+                cost_value_loss_sum += cost_value_loss.detach()
                 entropy_sum += mean_entropy.detach()
                 clip_frac_sum += clip_frac_t.detach()
                 total_mb_count += 1
@@ -363,21 +313,20 @@ def ppo_update_gtrxl(
     metrics = {
         "policy_loss": policy_loss_val,
         "value_loss": value_loss_val,
+        "cost_value_loss": float((cost_value_loss_sum / denom).item()),
         "entropy": entropy_val,
         "exact_kl": float(last_epoch_kl),
         "kl_early_stop": bool(kl_early_stop),
         "clip_fraction": clip_fraction_val,
         "explained_variance": float(ev_pre),
+        "cost_explained_variance": float(cost_ev_pre),
+        "lagrange_lambda": float(lagrange_lambda),
+        "lagrange_integral": float(lagrange_integral),
+        "mean_cost_signal": float(mean_cost_signal),
         "n_epochs_ran": int(n_epochs_ran),
         "lr": float(optimizer.param_groups[0]["lr"]),
         "entropy_coef": float(entropy_coef),
     }
-    if use_safe_lagrangian:
-        metrics["cost_value_loss"] = float((cost_value_loss_sum / denom).item())
-        metrics["cost_explained_variance"] = float(cost_ev_pre)
-        metrics["lagrange_lambda"] = float(lagrange_lambda)
-        metrics["lagrange_integral"] = float(lagrange_integral)
-        metrics["mean_cost_signal"] = float(mean_cost_signal)
     return policy_loss_val, value_loss_val, entropy_val, metrics
 
 
@@ -422,7 +371,6 @@ def collect_stage1_episode(
     cost_value_tensors = []
     logits_tensors = []
     terminal_info = {}
-    use_cost_critic = bool(getattr(policy, "enable_cost_critic", False))
 
     sample_generator = None
     if episode_seed is not None:
@@ -449,32 +397,22 @@ def collect_stage1_episode(
                 sample_generator.manual_seed((int(episode_seed) + step) & 0x7FFFFFFFFFFFFFFF)
 
             with torch.no_grad():
-                if use_cost_critic:
-                    gelu_action, logprob, value, cost_value, logits = (
-                        policy.get_action_and_logprob(
-                            full_cont,
-                            full_layer,
-                            full_prev_g,
-                            return_logits=True,
-                            generator=sample_generator,
-                            return_cost_value=True,
-                        )
-                    )
-                    cost_value_tensors.append(cost_value.detach().reshape(()))
-                else:
-                    gelu_action, logprob, value, logits = policy.get_action_and_logprob(
+                gelu_action, logprob, value, cost_value, logits = (
+                    policy.get_action_and_logprob(
                         full_cont,
                         full_layer,
                         full_prev_g,
                         return_logits=True,
                         generator=sample_generator,
                     )
+                )
 
             gelu_action_idx = int(gelu_action.item())
             _next_state, _step_reward, done, info = env.step(gelu_action_idx)
 
             logprob_tensors.append(logprob.detach().reshape(()))
             value_tensors.append(value.detach().reshape(()))
+            cost_value_tensors.append(cost_value.detach().reshape(()))
             logits_tensors.append(logits.detach())
 
             cont_features.append(cont_feat_record)
@@ -491,11 +429,7 @@ def collect_stage1_episode(
 
     logprob_values = _stage1_scalar_tensors_to_float_list(logprob_tensors)
     critic_values = _stage1_scalar_tensors_to_float_list(value_tensors)
-    cost_critic_values = (
-        _stage1_scalar_tensors_to_float_list(cost_value_tensors)
-        if use_cost_critic
-        else None
-    )
+    cost_critic_values = _stage1_scalar_tensors_to_float_list(cost_value_tensors)
     old_logits_list = _stage1_logits_tensors_to_numpy_list(logits_tensors)
     layer_rewards = [
         float(r)
@@ -504,11 +438,10 @@ def collect_stage1_episode(
     episode_reward = float(
         terminal_info.get("episode_reward", sum(layer_rewards))
     )
-    layer_costs = (
-        [float(c) for c in terminal_info.get("layer_costs", [0.0] * total_layers)]
-        if use_cost_critic
-        else None
-    )
+    layer_costs = [
+        float(c)
+        for c in terminal_info.get("layer_costs", [0.0] * total_layers)
+    ]
     episode_cost_signal = float(terminal_info.get("episode_cost_signal", 0.0))
     feasible = bool(terminal_info.get("feasible", env.last_episode_feasible))
 
@@ -581,7 +514,6 @@ def _build_stage1_parallel_runner(
     kl_temperature,
     prob_tolerance,
     eval_split_name,
-    reward_mode=stage1_config.STAGE1_DEFAULT_REWARD_MODE,
 ):
     """Construct the Stage-1 multi-GPU rollout runner once at training start."""
     from rfr.search.rl.stage1.parallel_runner import build_stage1_parallel_runner
@@ -594,7 +526,6 @@ def _build_stage1_parallel_runner(
     num_metrics = workflow.get_num_metrics()
     total_layers = workflow.total_layers
     evaluator_self = workflow
-    resolved_reward_mode = stage1_config.normalize_stage1_reward_mode(reward_mode)
 
     def env_factory(model, handler, device, eval_wrapper):
         del model, handler, device
@@ -607,7 +538,6 @@ def _build_stage1_parallel_runner(
             kl_temperature=float(kl_temperature),
             prob_tolerance=float(prob_tolerance),
             num_metrics=num_metrics,
-            reward_mode=resolved_reward_mode,
         )
 
     def collect_episode(*, worker, episode_seed):
