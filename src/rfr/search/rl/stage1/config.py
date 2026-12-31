@@ -55,6 +55,26 @@ SAFE_LAGRANGIAN_KI = 0.005
 SAFE_LAGRANGIAN_KP = 0.30
 SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP = 1.0
 
+# TEMPORARY A/B SWITCH: signed (baseline) vs nonneg (zero safe-side subsidy, d=0.005).
+STAGE1_COST_MODE_SIGNED = "signed"
+STAGE1_COST_MODE_NONNEG = "nonneg"
+STAGE1_COST_MODES = (STAGE1_COST_MODE_SIGNED, STAGE1_COST_MODE_NONNEG)
+STAGE1_DEFAULT_COST_MODE = STAGE1_COST_MODE_SIGNED
+SAFE_LAGRANGIAN_NONNEG_COST_LIMIT = 0.005
+SAFE_LAGRANGIAN_NONNEG_LAMBDA_MAX = 3.0
+
+
+def normalize_stage1_cost_mode(raw_value):
+    """Normalize and validate the temporary Stage-1 safety-cost mode switch."""
+    if raw_value is None or str(raw_value).strip() == "":
+        return STAGE1_DEFAULT_COST_MODE
+    mode = str(raw_value).strip().lower().replace("-", "_")
+    if mode not in STAGE1_COST_MODES:
+        raise ValueError(
+            f"stage1_cost_mode must be one of {STAGE1_COST_MODES}, got {raw_value!r}"
+        )
+    return mode
+
 STAGE1_CALIB_SPLIT = "stage1_calib"
 STAGE1_CALIB_SIZE = 512
 STAGE1_KL_TEMPERATURE = 2.0

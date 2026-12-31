@@ -28,6 +28,7 @@ class TransformerOptEnv:
         kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
         prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
         num_metrics=2,
+        cost_mode=stage1_config.STAGE1_DEFAULT_COST_MODE,
     ):
         self.total_layers = int(total_layers)
         if self.total_layers < 1:
@@ -36,6 +37,7 @@ class TransformerOptEnv:
         self.baseline_loss, self.baseline_p, self.baseline_s = baseline_metrics
         self.evaluator = evaluator
         self.num_metrics = int(num_metrics)
+        self.cost_mode = stage1_config.normalize_stage1_cost_mode(cost_mode)
 
         self.kl_temperature = float(kl_temperature)
         if self.kl_temperature <= 0.0:
@@ -182,12 +184,20 @@ class TransformerOptEnv:
         ]
 
         episode_reward = float(sum(saving_layer_rewards))
-        terminal_cost = float(
-            violation_signed
-            + 0.5
-            * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
-            * (violation_pos ** 2)
-        )
+        if self.cost_mode == stage1_config.STAGE1_COST_MODE_NONNEG:
+            terminal_cost = float(
+                violation_pos
+                + 0.5
+                * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
+                * (violation_pos ** 2)
+            )
+        else:
+            terminal_cost = float(
+                violation_signed
+                + 0.5
+                * stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO
+                * (violation_pos ** 2)
+            )
         layer_costs = [0.0] * (self.total_layers - 1) + [terminal_cost]
         return (
             saving_layer_rewards,
