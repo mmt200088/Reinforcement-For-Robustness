@@ -114,32 +114,17 @@ def ppo_update_gtrxl(
             cost_ev_pre = 0.0
         mean_cost_signal = float(costs.sum(dim=1).mean().item())
 
-    # PI-Lagrangian dual update with symmetric integral anti-windup (Stooke et al., ICML 2020)
-    cost_mode = stage1_config.normalize_stage1_cost_mode(
-        getattr(workflow, "stage1_cost_mode", stage1_config.STAGE1_DEFAULT_COST_MODE)
+    # PI-Lagrangian dual update with symmetric anti-windup around d > 0 (Stooke et al., ICML 2020)
+    cost_limit = float(stage1_config.SAFE_LAGRANGIAN_COST_LIMIT)
+    lambda_max = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX)
+    cost_error = mean_cost_signal - cost_limit
+    integral_error = float(
+        np.clip(
+            cost_error / max(cost_limit, 1e-8),
+            -float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
+            float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
+        )
     )
-    if cost_mode == stage1_config.STAGE1_COST_MODE_NONNEG:
-        cost_limit = float(stage1_config.SAFE_LAGRANGIAN_NONNEG_COST_LIMIT)
-        lambda_max = float(stage1_config.SAFE_LAGRANGIAN_NONNEG_LAMBDA_MAX)
-        cost_error = mean_cost_signal - cost_limit
-        integral_error = float(
-            np.clip(
-                cost_error / max(cost_limit, 1e-8),
-                -float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
-                float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
-            )
-        )
-    else:
-        cost_limit = float(stage1_config.SAFE_LAGRANGIAN_COST_LIMIT)
-        lambda_max = float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX)
-        cost_error = mean_cost_signal - cost_limit
-        integral_error = float(
-            np.clip(
-                cost_error,
-                -float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
-                float(stage1_config.SAFE_LAGRANGIAN_INTEGRAL_ERR_CLIP),
-            )
-        )
     prev_integral = float(
         getattr(
             workflow,
@@ -531,7 +516,6 @@ def _build_stage1_parallel_runner(
     kl_temperature,
     prob_tolerance,
     eval_split_name,
-    cost_mode=stage1_config.STAGE1_DEFAULT_COST_MODE,
 ):
     """Construct the Stage-1 multi-GPU rollout runner once at training start."""
     from rfr.search.rl.stage1.parallel_runner import build_stage1_parallel_runner
@@ -544,7 +528,6 @@ def _build_stage1_parallel_runner(
     num_metrics = workflow.get_num_metrics()
     total_layers = workflow.total_layers
     evaluator_self = workflow
-    normalized_cost_mode = stage1_config.normalize_stage1_cost_mode(cost_mode)
 
     def env_factory(model, handler, device, eval_wrapper):
         del model, handler, device
@@ -557,7 +540,6 @@ def _build_stage1_parallel_runner(
             kl_temperature=float(kl_temperature),
             prob_tolerance=float(prob_tolerance),
             num_metrics=num_metrics,
-            cost_mode=normalized_cost_mode,
         )
 
     def collect_episode(*, worker, episode_seed):

@@ -87,9 +87,6 @@ def run_stage1(workflow):
     stage1_kl_threshold_mode = str(
         getattr(workflow, "stage1_kl_threshold_mode", "pinsker")
     )
-    stage1_cost_mode = stage1_config.normalize_stage1_cost_mode(
-        getattr(workflow, "stage1_cost_mode", stage1_config.STAGE1_DEFAULT_COST_MODE)
-    )
     all4_ref_kl = None
 
     if workflow.skip_stage1_rl:
@@ -536,7 +533,7 @@ def run_stage1(workflow):
         workflow.log(
             f"[信息] 使用无标签校准集 {online_reward_split} 进行温度-KL 保真度在线评估 "
             f"(T={stage1_kl_temperature:g}, KL <= {stage1_kl_threshold:.6f}, "
-            f"Safe-Lagrangian 双 Critic, cost_mode={stage1_cost_mode})"
+            "Safe-Lagrangian 双 Critic 非负违约代价)"
         )
         rl_evaluator = RLEvaluatorWrapper(
             workflow, online_reward_split, stage1_kl_temperature
@@ -551,7 +548,6 @@ def run_stage1(workflow):
             kl_temperature=stage1_kl_temperature,
             prob_tolerance=stage1_prob_tolerance,
             num_metrics=workflow.get_num_metrics(),
-            cost_mode=stage1_cost_mode,
         )
 
         _stage1_model_type = (
@@ -647,7 +643,7 @@ def run_stage1(workflow):
                 "entropy_end": float(stage1_config.PPO_ENTROPY_END),
                 "kl_mode": "exact_analytical",
                 "reward_mode": "safe_lagrangian",
-                "cost_mode": str(stage1_cost_mode),
+                "cost_mode": "nonneg",
             },
         })
         workflow.log(
@@ -676,18 +672,10 @@ def run_stage1(workflow):
             "prob_tolerance": float(stage1_prob_tolerance),
             "output_kl_threshold": float(stage1_kl_threshold),
             "reward_mode": "safe_lagrangian",
-            "cost_mode": str(stage1_cost_mode),
+            "cost_mode": "nonneg",
             "lagrange_lambda_init": float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_INIT),
-            "lagrange_lambda_max": float(
-                stage1_config.SAFE_LAGRANGIAN_NONNEG_LAMBDA_MAX
-                if stage1_cost_mode == stage1_config.STAGE1_COST_MODE_NONNEG
-                else stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX
-            ),
-            "cost_limit": float(
-                stage1_config.SAFE_LAGRANGIAN_NONNEG_COST_LIMIT
-                if stage1_cost_mode == stage1_config.STAGE1_COST_MODE_NONNEG
-                else stage1_config.SAFE_LAGRANGIAN_COST_LIMIT
-            ),
+            "lagrange_lambda_max": float(stage1_config.SAFE_LAGRANGIAN_LAMBDA_MAX),
+            "cost_limit": float(stage1_config.SAFE_LAGRANGIAN_COST_LIMIT),
             "lagrange_ki": float(stage1_config.SAFE_LAGRANGIAN_KI),
             "lagrange_kp": float(stage1_config.SAFE_LAGRANGIAN_KP),
             "cost_quad_rho": float(stage1_config.SAFE_LAGRANGIAN_COST_QUAD_RHO),
@@ -719,7 +707,6 @@ def run_stage1(workflow):
             kl_temperature=stage1_kl_temperature,
             prob_tolerance=stage1_prob_tolerance,
             eval_split_name=online_reward_split,
-            cost_mode=stage1_cost_mode,
         )
         if _stage1_parallel_runner is not None:
             workflow.log(
@@ -753,7 +740,6 @@ def run_stage1(workflow):
         def _build_ev_runtime_state():
             state = {
                 "current_episode": int(workflow.current_episode),
-                "stage1_cost_mode": str(stage1_cost_mode),
                 "return_normalizer_mean": float(workflow.return_normalizer.mean),
                 "return_normalizer_var": float(workflow.return_normalizer.var),
                 "return_normalizer_count": float(workflow.return_normalizer.count),
@@ -1249,7 +1235,7 @@ def run_stage1(workflow):
                         float(best_output_kl) if math.isfinite(best_output_kl) else None
                     ),
                     "reward_mode": "safe_lagrangian",
-                    "cost_mode": str(stage1_cost_mode),
+                    "cost_mode": "nonneg",
                     "cost_value_loss": float(update_metrics["cost_value_loss"]),
                     "cost_explained_variance": float(update_metrics["cost_explained_variance"]),
                     "lagrange_lambda": float(update_metrics["lagrange_lambda"]),

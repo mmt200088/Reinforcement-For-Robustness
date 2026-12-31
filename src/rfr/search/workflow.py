@@ -145,7 +145,6 @@ class SearchWorkflow(TrainerCallback):
                  stage1_kl_temperature=stage1_config.STAGE1_KL_TEMPERATURE,
                  stage1_prob_tolerance=stage1_config.STAGE1_PROB_DEVIATION_TOLERANCE,
                  stage1_kl_threshold=None,
-                 stage1_cost_mode=stage1_config.STAGE1_DEFAULT_COST_MODE,
                  stage2_limit_tolerance=None,
                  stage2_stability_tolerance=None,
                  stage2_stability_multiplier=2.0,
@@ -303,9 +302,6 @@ class SearchWorkflow(TrainerCallback):
             if self.stage1_kl_threshold <= 0.0:
                 raise ValueError(f"stage1_kl_threshold must be positive, got {stage1_kl_threshold!r}")
             self.stage1_kl_threshold_mode = "direct"
-        self.stage1_cost_mode = stage1_config.normalize_stage1_cost_mode(
-            stage1_cost_mode
-        )
 
         self._prepare_rl_datasets(
             train_data=train_data,

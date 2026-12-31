@@ -42,7 +42,6 @@ Stage 1 PPO:
   --stage1-kl-temperature FLOAT
   --stage1-prob-tolerance FLOAT
   --stage1-kl-threshold FLOAT
-  --stage1-cost-mode signed|nonneg
   --stage1-accuracy-tolerance FLOAT
   --stage1-rl-devices auto|DEVICE_LIST
   --wandb-project NAME
@@ -229,7 +228,6 @@ STAGE1_CALIB_SIZE="512"
 STAGE1_KL_TEMPERATURE="2.0"
 STAGE1_PROB_TOLERANCE="0.015"
 STAGE1_KL_THRESHOLD=""
-STAGE1_COST_MODE="signed"
 STAGE1_ACCURACY_TOLERANCE="0.001"
 STAGE1_RL_DEVICES=""
 WANDB_PROJECT_ARG=""
@@ -308,7 +306,6 @@ while [ "$#" -gt 0 ]; do
     --stage1-kl-temperature) require_value "$@"; STAGE1_KL_TEMPERATURE="$2"; shift 2 ;;
     --stage1-prob-tolerance) require_value "$@"; STAGE1_PROB_TOLERANCE="$2"; shift 2 ;;
     --stage1-kl-threshold) require_value "$@"; STAGE1_KL_THRESHOLD="$2"; shift 2 ;;
-    --stage1-cost-mode) require_value "$@"; STAGE1_COST_MODE="$2"; shift 2 ;;
     --stage1-accuracy-tolerance) require_value "$@"; STAGE1_ACCURACY_TOLERANCE="$2"; shift 2 ;;
     --stage1-rl-devices) require_value "$@"; STAGE1_RL_DEVICES="$2"; shift 2 ;;
     --wandb-project) require_value "$@"; WANDB_PROJECT_ARG="$2"; shift 2 ;;
@@ -462,9 +459,6 @@ if [ "$ALGORITHM" = "rl" ] && [ "$MODE" = "stage1-only" ]; then
   else
     CONSTRAINT_SLUG="s1kl_t${STAGE1_KL_TEMPERATURE}_d${STAGE1_PROB_TOLERANCE}_n${STAGE1_CALIB_SIZE}"
   fi
-  if [ "$STAGE1_COST_MODE" != "signed" ]; then
-    CONSTRAINT_SLUG="${CONSTRAINT_SLUG}_${STAGE1_COST_MODE}"
-  fi
 else
   CONSTRAINT_SLUG="s1t${STAGE1_ACCURACY_TOLERANCE}_s2t${STAGE2_LIMIT_TOLERANCE}_s2st${STABILITY_VALUE}"
 fi
@@ -545,7 +539,6 @@ CMD=(
   --stage1_calib_size "$STAGE1_CALIB_SIZE"
   --stage1_kl_temperature "$STAGE1_KL_TEMPERATURE"
   --stage1_prob_tolerance "$STAGE1_PROB_TOLERANCE"
-  --stage1_cost_mode "$STAGE1_COST_MODE"
   --stage2_limit_tolerance "$STAGE2_LIMIT_TOLERANCE"
   --stage2_stability_tolerance "$STAGE2_STABILITY_TOLERANCE"
   --stage2_stability_multiplier "$STAGE2_STABILITY_MULTIPLIER"
